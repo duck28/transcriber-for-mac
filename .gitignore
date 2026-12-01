@@ -5,3 +5,5 @@ build/
 .claude/
 *.dmg
 *.zip
+__pycache__/
+*.pyc

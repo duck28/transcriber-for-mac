@@ -54,6 +54,8 @@ final class TranscriptionModel: ObservableObject {
     static let systemAudioSourceID = "system"
 
     // MARK: Transcript
+    /// Identifies a new transcript even when its segment count matches the previous one.
+    @Published private(set) var transcriptID = UUID()
     @Published private(set) var segments: [TranscriptSegment] = []
     @Published private(set) var partialText = ""
     @Published private(set) var title = ""
@@ -83,6 +85,14 @@ final class TranscriptionModel: ObservableObject {
     @Published private(set) var locales: [Locale] = []
     @Published private(set) var installedLocaleIDs: Set<String> = []
     @AppStorage("localeIdentifier") var localeIdentifier = Locale.current.identifier
+    /// Names and technical terms used as recognition hints; never replacements for recognized text.
+    @AppStorage("recognitionGlossary") var recognitionGlossary = ""
+    @AppStorage("whisperCompute") var whisperCompute: WhisperCompute = .automatic
+    var glossaryTerms: [String] {
+        Array(recognitionGlossary.components(separatedBy: .newlines)
+            .map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100)) }
+            .filter { !$0.isEmpty }.prefix(100))
+    }
     /// Languages used to transcribe, most recent first.
     @Published private(set) var recentLocaleIDs: [String] {
         didSet { defaults.set(recentLocaleIDs, forKey: "recentLocales") }
@@ -303,12 +313,12 @@ final class TranscriptionModel: ObservableObject {
     /// Where the selected Whisper model comes from; nil if a custom model isn't filled in.
     var whisperModelSource: WhisperEngine.ModelSource? {
         guard whisperModel == .custom else {
-            return WhisperEngine.ModelSource(repo: WhisperModel.defaultRepo, variant: whisperModel.rawValue)
+            return WhisperEngine.ModelSource(repo: WhisperModel.defaultRepo, variant: whisperModel.rawValue, compute: whisperCompute)
         }
         let repo = whisperCustomRepo.trimmingCharacters(in: .whitespaces)
         let variant = whisperCustomVariant.trimmingCharacters(in: .whitespaces)
         guard !repo.isEmpty, !variant.isEmpty else { return nil }
-        return WhisperEngine.ModelSource(repo: repo, variant: variant)
+        return WhisperEngine.ModelSource(repo: repo, variant: variant, compute: whisperCompute)
     }
 
     func refreshWhisperModel() {
@@ -409,8 +419,8 @@ final class TranscriptionModel: ObservableObject {
         do {
             let locale = Locale(identifier: localeIdentifier)
             let live: SpeechTranscribing = usesWhisper
-                ? WhisperLiveTranscriber(locale: locale, parameters: effectiveWhisperParameters)
-                : try LiveTranscriber(locale: locale)
+                ? WhisperLiveTranscriber(locale: locale, parameters: effectiveWhisperParameters, glossary: glossaryTerms)
+                : try LiveTranscriber(locale: locale, glossary: glossaryTerms)
             transcriber = live
             live.onPartial = { [weak self] text in self?.partialText = text }
             live.onFinal = { [weak self] text in
@@ -497,6 +507,7 @@ final class TranscriptionModel: ObservableObject {
         hasUnsavedChanges = false
         lastAutosaveError = nil
         startDate = Date()
+        transcriptID = UUID()
         return true
     }
 
@@ -837,10 +848,10 @@ final class TranscriptionModel: ObservableObject {
         let transcriber: FileTranscriber
         if usesWhisper {
             try await prepareWhisper()
-            transcriber = FileTranscriber(whisper: .shared, locale: locale, parameters: effectiveWhisperParameters)
+            transcriber = FileTranscriber(whisper: .shared, locale: locale, parameters: effectiveWhisperParameters, glossary: glossaryTerms)
         } else {
             guard await LiveTranscriber.requestAuthorization() else { throw LiveTranscriber.TranscriberError.notAuthorized }
-            transcriber = try FileTranscriber(locale: locale)
+            transcriber = try FileTranscriber(locale: locale, glossary: glossaryTerms)
         }
         try await transcriber.transcribe(url, onProgress: { [weak self] progress in
             self?.activity?.progress = progress

@@ -1,14 +1,19 @@
 import SwiftUI
 
+@MainActor
 struct ContentView: View {
     @EnvironmentObject private var model: TranscriptionModel
     @State private var isDropTargeted = false
     @State private var renameText = ""
+    @State private var showsLocalAI = false
+    @State private var localAIMode = "Notes"
+    @State private var revealSegment: UUID?
+    @ObservedObject private var updater = UpdateChecker.shared
+    @StateObject private var aiWorkspace = LocalAIWorkspace()
+    @StateObject private var speakerWorkspace = LocalSpeakers()
 
     /// Whether new text scrolls into view: only while the transcript is scrolled to the end.
     @State private var followsNewText = true
-    @State private var lastContentTop: CGFloat = 0
-    @State private var viewportHeight: CGFloat = 0
 
     // The transcript folder pane
     @State private var window: NSWindow?
@@ -43,6 +48,10 @@ struct ContentView: View {
         .sheet(isPresented: $model.showYouTubeImport) {
             YouTubeImportSheet().environmentObject(model)
         }
+        .sheet(isPresented: $showsLocalAI) {
+            LocalAIView(workspace: aiWorkspace, speakers: speakerWorkspace, mode: $localAIMode) { segment in revealSegment = segment; showsLocalAI = false }
+                .environmentObject(model)
+        }
         .alert("Rename Transcript", isPresented: $model.showRenameTranscript) {
             TextField("Name", text: $renameText)
             Button("Rename") { model.renameTranscript(renameText) }
@@ -75,18 +84,30 @@ struct ContentView: View {
                 .safeAreaInset(edge: .top, spacing: 0) { notices }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 0) {
-                        if !followsNewText && (model.isRunning || model.activity != nil) {
+                        if !followsNewText {
                             latestButton(proxy)
                         }
                         controlBar
                     }
                 }
                 .onChange(of: model.segments.count) {
-                    if model.segments.isEmpty { followsNewText = true }
-                    if followsNewText { withAnimation { proxy.scrollTo("bottom") } }
+                    if followsNewText { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onChange(of: model.partialText) {
-                    if followsNewText { proxy.scrollTo("bottom") }
+                    if followsNewText { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+                .onChange(of: model.transcriptID) {
+                    aiWorkspace.reset(); speakerWorkspace.reset()
+                    localAIMode = "Notes"
+                    followsNewText = true
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+                .onChange(of: revealSegment) {
+                    if let revealSegment {
+                        followsNewText = false
+                        proxy.scrollTo(revealSegment, anchor: .center)
+                        self.revealSegment = nil
+                    }
                 }
         }
         .overlay { if isDropTargeted { dropHighlight } }
@@ -160,6 +181,8 @@ struct ContentView: View {
             .help(model.showsSidebar ? "Hide the transcript folder (⌃⌘S)" : "Show the transcript folder (⌃⌘S)")
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            Button("Local AI", systemImage: "sparkles") { showsLocalAI = true }
+                .help("Generate notes, ask your transcripts, refine text, or label speakers locally")
             Toggle(isOn: $model.narratorMode) {
                 Label("Narrator Mode", systemImage: "captions.bubble")
             }
@@ -226,44 +249,19 @@ struct ContentView: View {
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity)
             .background {
-                GeometryReader { geometry in
-                    Color.clear.preference(key: ContentFrameKey.self, value: geometry.frame(in: .named("transcript")))
-                }
+                TranscriptScrollObserver { followsNewText = $0 }
             }
         }
-        .coordinateSpace(.named("transcript"))
-        .background {
-            GeometryReader { geometry in
-                Color.clear
-                    .onAppear { viewportHeight = geometry.size.height }
-                    .onChange(of: geometry.size.height) { _, height in viewportHeight = height }
-            }
-        }
-        .onPreferenceChange(ContentFrameKey.self) { frame in contentMoved(frame) }
         .overlay {
             if model.segments.isEmpty && model.partialText.isEmpty { emptyState }
         }
-    }
-
-    /// Follows new text while the transcript is scrolled to the end, and stops once the user scrolls back to read.
-    private func contentMoved(_ frame: CGRect) {
-        // Within the control bar's height of the end counts as the end.
-        let isAtEnd = frame.maxY - viewportHeight < 120
-        // Scrolling new text into view only ever moves the content up, so content moving down is the user
-        // scrolling back. (Removing the preview line can move it down too, but then the view is still at the end.)
-        if isAtEnd {
-            followsNewText = true
-        } else if frame.minY > lastContentTop + 1 {
-            followsNewText = false
-        }
-        lastContentTop = frame.minY
     }
 
     /// Shown while new text arrives but the user has scrolled back to read.
     private func latestButton(_ proxy: ScrollViewProxy) -> some View {
         Button {
             followsNewText = true
-            withAnimation { proxy.scrollTo("bottom") }
+            proxy.scrollTo("bottom", anchor: .bottom)
         } label: {
             Label("Latest", systemImage: "arrow.down")
         }
@@ -337,6 +335,11 @@ struct ContentView: View {
     @ViewBuilder
     private var notices: some View {
         VStack(spacing: 8) {
+            if updater.updateAvailable && !updater.dismissed {
+                NoticeCard(text: "Transcriber \(updater.latestVersion ?? "") is available.",
+                           systemImage: "arrow.down.circle.fill", tint: .blue,
+                           onClose: { updater.dismissed = true }, action: ("View Release", updater.openRelease))
+            }
             if let activity = model.activity {
                 ActivityCard(activity: activity, onCancel: model.cancelImport)
             }
@@ -525,15 +528,6 @@ struct ContentView: View {
 }
 
 // MARK: - Pieces
-
-/// Where the transcript's content is in its scroll view.
-private struct ContentFrameKey: PreferenceKey {
-    static let defaultValue = CGRect.zero
-
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        value = nextValue()
-    }
-}
 
 private struct SegmentRow: View {
     /// nil for the text that is still being recognized.

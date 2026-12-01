@@ -1,5 +1,6 @@
 import SwiftUI
 
+@MainActor
 struct SettingsView: View {
     @EnvironmentObject private var model: TranscriptionModel
 
@@ -16,6 +17,12 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 if model.usesWhisper {
+                    Picker("Processing", selection: $model.whisperCompute) {
+                        ForEach(WhisperCompute.allCases) { Text($0.title).tag($0) }
+                    }
+                    .onChange(of: model.whisperCompute) { model.refreshWhisperModel() }
+                    Text("Whisper runs through Core ML. The recommended setting uses the Neural Engine for recognition and allows GPU audio processing. GPU + CPU allows Core ML to use the graphics processor with CPU fallback; CPU only disables acceleration. Changes apply to the next transcription.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Picker("Whisper model", selection: $model.whisperModel) {
                         ForEach(WhisperModel.allCases) { Text($0.title).tag($0) }
                     }
@@ -49,6 +56,18 @@ struct SettingsView: View {
                 expertOptions
             }
 
+            Section("Recognition Glossary") {
+                TextEditor(text: $model.recognitionGlossary)
+                    .font(.body).frame(height: 100)
+                    .accessibilityLabel("Names and technical terms, one per line")
+                Text("One name or technical term per line, up to 100 terms. Apple Speech receives contextual hints; Whisper receives a bounded prompt. Hints improve recognition without replacing the original transcript. Changes apply to the next transcription.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .disabled(!model.isIdle)
+
+            LocalAISettingsView()
+            UpdateSettingsView()
+
             Section("Saving") {
                 Toggle("Save transcripts automatically", isOn: $model.autosaveEnabled)
                 Toggle("Save audio next to the transcript", isOn: $model.recordAudio)
@@ -80,8 +99,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 560, height: 720)
     }
 
     /// Whisper's decoding and live-phrase parameters; the defaults apply while this is off.

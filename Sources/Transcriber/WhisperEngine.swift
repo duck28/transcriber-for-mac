@@ -1,6 +1,25 @@
 import Foundation
 import WhisperKit
 
+enum WhisperCompute: String, CaseIterable, Identifiable, Sendable {
+    case automatic, gpu, cpu
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .automatic: return "Neural Engine + GPU (recommended)"
+        case .gpu: return "GPU + CPU"
+        case .cpu: return "CPU only"
+        }
+    }
+    var options: ModelComputeOptions {
+        switch self {
+        case .automatic: return ModelComputeOptions()
+        case .gpu: return ModelComputeOptions(melCompute: .cpuAndGPU, audioEncoderCompute: .cpuAndGPU, textDecoderCompute: .cpuAndGPU)
+        case .cpu: return ModelComputeOptions(melCompute: .cpuOnly, audioEncoderCompute: .cpuOnly, textDecoderCompute: .cpuOnly)
+        }
+    }
+}
+
 /// Which speech recognizer transcribes. Both run on this Mac.
 enum SpeechEngine: String, CaseIterable, Identifiable {
     /// macOS speech recognition (the Dictation models).
@@ -115,6 +134,7 @@ actor WhisperEngine {
     struct ModelSource: Equatable, Sendable {
         var repo: String
         var variant: String
+        var compute: WhisperCompute = .automatic
     }
 
     enum EngineError: LocalizedError {
@@ -177,6 +197,7 @@ actor WhisperEngine {
             }
             onProgress(nil)
             let config = WhisperKitConfig(modelFolder: folder.path, tokenizerFolder: Self.modelsFolder,
+                                          computeOptions: source.compute.options,
                                           verbose: false, load: true, download: false)
             let kit = try await WhisperKit(config)
             // The first recognition after loading is several times slower; get it out of the way now.
@@ -199,9 +220,10 @@ actor WhisperEngine {
     /// Decoding ends early (with the text so far) once `shouldStop` returns true.
     func transcribe(_ samples: [Float], language: String?, swissSpelling: Bool, wordTimestamps: Bool,
                     parameters: WhisperParameters = .standard,
+                    glossary: [String] = [],
                     shouldStop: (@Sendable () -> Bool)? = nil) async throws -> Recognition? {
         guard let kit = loaded?.kit else { throw EngineError.noModel }
-        let options = DecodingOptions(language: language,
+        var options = DecodingOptions(language: language,
                                       temperature: parameters.temperature,
                                       temperatureIncrementOnFallback: parameters.temperatureIncrementOnFallback,
                                       temperatureFallbackCount: parameters.temperatureFallbackCount,
@@ -213,6 +235,10 @@ actor WhisperEngine {
                                       firstTokenLogProbThreshold: parameters.firstTokenLogProbThreshold,
                                       noSpeechThreshold: parameters.noSpeechThreshold,
                                       chunkingStrategy: .none)
+        if !glossary.isEmpty, let tokenizer = kit.tokenizer {
+            // Whisper's conditioning context is bounded, keeping the earliest user-provided terms first.
+            options.promptTokens = Array(tokenizer.encode(text: glossary.joined(separator: ", ")).prefix(180))
+        }
         let results = try await kit.transcribe(audioArray: samples, decodeOptions: options,
                                                callback: shouldStop.map { stop in { _ in stop() ? false : nil } })
         // Whisper invents text for silence and noise ("Untertitel im Auftrag des ZDF"); drop such segments.

@@ -23,17 +23,20 @@ final class FileTranscriber {
     }
 
     private let recognizer: Recognizer
+    private let glossary: [String]
     private let blockDuration: TimeInterval = 0.25
     private let minChunk: TimeInterval
     private let maxChunk: TimeInterval
 
-    init(locale: Locale) throws {
+    init(locale: Locale, glossary: [String] = []) throws {
         recognizer = .apple(try LiveTranscriber.makeRecognizer(locale: locale))
+        self.glossary = glossary
         (minChunk, maxChunk) = (20, 45)
     }
 
     /// Transcribes with Whisper; the engine must already have a model prepared.
-    init(whisper engine: WhisperEngine, locale: Locale, parameters: WhisperParameters = .standard) {
+    init(whisper engine: WhisperEngine, locale: Locale, parameters: WhisperParameters = .standard, glossary: [String] = []) {
+        self.glossary = glossary
         recognizer = .whisper(engine, language: WhisperEngine.languageCode(for: locale),
                               swissSpelling: locale.region?.identifier == "CH", parameters: parameters)
         (minChunk, maxChunk) = (15, 28)
@@ -126,7 +129,7 @@ final class FileTranscriber {
             }
             try Task.checkCancellation()
             let result = try await engine.transcribe(samples, language: language, swissSpelling: swissSpelling,
-                                                     wordTimestamps: true, parameters: parameters)
+                                                     wordTimestamps: true, parameters: parameters, glossary: glossary)
             return result.map { ($0.text, $0.words) }
         }
     }
@@ -138,6 +141,7 @@ final class FileTranscriber {
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
         request.taskHint = .dictation
+        request.contextualStrings = glossary
 
         let box = TaskBox()
         return try await withTaskCancellationHandler {

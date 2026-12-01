@@ -32,6 +32,7 @@ final class LiveTranscriber {
     static let speechFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
     private let recognizer: SFSpeechRecognizer
+    private let glossary: [String]
     private let converter = BufferConverter(outputFormat: LiveTranscriber.speechFormat)
 
     private let lock = NSLock()
@@ -47,8 +48,9 @@ final class LiveTranscriber {
     private let pauseInterval: TimeInterval = 1.6
     private let maxSegmentDuration: TimeInterval = 50
 
-    init(locale: Locale) throws {
+    init(locale: Locale, glossary: [String] = []) throws {
         recognizer = try Self.makeRecognizer(locale: locale)
+        self.glossary = glossary
     }
 
     /// An on-device recognizer for `locale`, or an error explaining why there is none.
@@ -122,6 +124,7 @@ final class LiveTranscriber {
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
+        request.contextualStrings = glossary
 
         segmentID += 1
         let id = segmentID

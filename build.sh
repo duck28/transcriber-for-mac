@@ -22,6 +22,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Transcriber" "$APP/Contents/MacOS/Transcriber"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp scripts/transcriber_diarize.py "$APP/Contents/Resources/transcriber_diarize.py"
 
 # Generate the standard macOS icon sizes from the source logo on every build.
 ICON_TMP="$(mktemp -d)"

@@ -36,7 +36,7 @@ macOS ties privacy permissions (microphone, system audio, speech recognition) to
 Every release file is attested by the GitHub Actions run that built it ([build provenance](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)). With the [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify Transcriber-1.3.0-mac-arm64.dmg --repo duck28/transcriber-for-mac
+gh attestation verify Transcriber-1.4.0-mac-arm64.dmg --repo duck28/transcriber-for-mac
 ```
 
 ## First run
@@ -50,7 +50,11 @@ gh attestation verify Transcriber-1.3.0-mac-arm64.dmg --repo duck28/transcriber-
 - **Source:** the toolbar picker switches between *System Audio* and any microphone or audio interface. Microphones need the Microphone permission, which macOS asks for the first time you use one.
 - **Transcripts folder:** the sidebar button (⌃⌘S) opens the save folder on the left of the window, which grows by the pane's width so the transcript keeps its size. Make folders, rename (Return), move by dragging onto a folder or with **Move To**, and move items to the Trash (⌘⌫). Double-click opens a file. Moving or renaming the open transcript's file keeps auto-save writing to it.
 - **Naming a transcript:** click the window title, or choose **File › Rename Transcript…**. The saved file is renamed along with the subtitles and audio next to it. With nothing transcribed yet, this names the next transcript.
-- **Reading back:** scroll up while text is coming in and the view stays where you are; **Latest** jumps back to the newest text.
+- **Reading back:** scroll up while text is coming in and the view stays where you are, including during partial updates. Scroll to the bottom or choose **Latest** to follow new text again. **Latest** stays available after transcription stops.
+- **Local AI:** the **Local AI** toolbar button creates meeting notes with validated source references, answers questions about this transcript or searches your transcript folder with local embeddings, and produces editable cleaned-up or translated drafts. Original transcripts stay intact. See [setup and limits](#local-ai-setup).
+- **Recognition glossary:** add names and technical terms, one per line, in Settings. They become recognition hints for Apple Speech and Whisper, including live audio and imports.
+- **Speaker labels:** optional local sherpa-onnx diarization labels the transcript from matching audio. Rename speakers, edit the derived draft, and export both text and time ranges as JSON. See [speaker setup](#speaker-labels).
+- **Updates:** Transcriber checks its public GitHub releases when it starts. Disable this in Settings, or check manually under **Help › Check for Updates…**. Available updates open their release page when you choose; installation remains manual.
 - **Auto-save:** transcripts are saved after every segment to `~/Documents/Transcriber` (you can change the folder or turn auto-save off in Settings, ⌘,). The footer shows the file; click it to reveal it in Finder. **Save As…** (⇧⌘S) saves to a file you choose, and auto-save then keeps writing to that file.
 - **Save Audio:** with the toolbar toggle on, the audio is saved as an `.m4a` file next to the transcript.
 - **Close warning:** if transcription or an import is still running, or a transcript isn't saved, Transcriber asks before the window closes or the app quits.
@@ -80,6 +84,47 @@ Under Settings › Speech Recognition, switch the engine to **Whisper**. Whisper
 - **Models:** *Large v3 Turbo – fast* (≈ 650 MB, the default: a compressed version that is about twice as fast with nearly the same accuracy), *Large v3 Turbo – full precision* (≈ 1.6 GB, too slow for live transcription on base M-series chips), or *Small* (≈ 500 MB). The model is downloaded once from Hugging Face (`argmaxinc/whisperkit-coreml`) into `~/Library/Application Support/Transcriber/Whisper`; after that, transcription works offline. The first load also prepares the model for your Mac's Neural Engine, which can take a few minutes.
 - **Custom models:** choose *Custom…* and enter a Hugging Face repository and model folder, for example a Swiss German fine-tune converted with [whisperkittools](https://github.com/argmaxinc/whisperkittools).
 - **Live mode:** Whisper transcribes whole phrases. A preview updates about every second while someone talks, and the final text appears roughly 1–2 seconds after each pause (measured on an M3 with the default model).
+
+## Local AI setup
+
+1. Install and start [Ollama](https://docs.ollama.com/quickstart) on this Mac.
+2. Download a local instruction model and an embedding model. For example:
+   ```bash
+   ollama pull qwen3:4b
+   ollama pull embeddinggemma
+   ```
+3. In **Settings › Local AI**, leave the server at `http://127.0.0.1:11434`, choose **Find Installed Models**, then set the chat and embedding models. An embedding model is required for library searches and questions about long transcripts.
+4. Open **Local AI** in the toolbar. **Notes** produces summaries, decisions, action items and open questions. **Ask** supports this transcript or the transcripts folder. **Clean up** and **Translate** create editable drafts. Expand **Sources** to reveal a cited transcript segment or open a library file. **Copy** and **Save Draft** export the result without changing the original transcript.
+
+Only loopback Ollama servers and local models are accepted. Cloud models and redirects to remote servers are rejected before transcript content is sent. Stop transcription before starting an AI operation; each operation uses a snapshot of finalized text and can be cancelled. Drafts remain available when the panel is closed or a source is revealed, until a new transcript is started. Notes and answers use structured responses: unknown or missing source IDs are rejected, and an action owner or deadline is retained only when its exact wording occurs in cited evidence. Source checks do not establish that every model inference is correct; review a draft against its sources.
+
+Semantic search indexes `.txt` files containing timestamped transcript rows beneath the selected transcript save folder. It supports up to 300 files under 2 MB each and 1,200 text chunks. Embedding vectors and text hashes are cached locally in `~/Library/Application Support/Transcriber/LocalAI/embeddings.json`. **Clear Search Index** in Settings rebuilds the index on the next search; removing the file and restarting the app has the same effect. Model revisions and changed text invalidate cached vectors. Search retrieves the six most relevant passages. A question may have no answer in those passages. Writing tasks process up to 24 bounded text chunks rather than silently dropping the end of a transcript. Longer operations, unsupported models and output limits produce a visible error.
+
+### Speaker labels
+
+Speaker recognition is optional and does not use the language model to guess who spoke.
+
+1. Create a Python environment and install the worker dependencies:
+   ```bash
+   python3 -m venv ~/.local/share/transcriber-speakers
+   ~/.local/share/transcriber-speakers/bin/python -m pip install -r scripts/requirements-diarization.txt
+   ```
+   If working from an installed app without the repository, install `sherpa-onnx numpy soundfile` with that environment's Python instead.
+2. Download compatible [sherpa-onnx speaker diarization models](https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/index.html). Put the pyannote segmentation model in a folder as `segmentation.onnx`, and a compatible speaker embedding model (for example, a supported 3dspeaker model) as `embedding.onnx`. Transcriber never downloads speaker models automatically.
+3. Under **Settings › Local Speaker Recognition**, set the full Python executable path and that model folder. Install local FFmpeg if your audio format cannot be read by soundfile, including some M4A recordings.
+4. Stop transcription, choose **Local AI › Speakers**, and select the audio matching the transcript timeline. Imported audio is preselected where available. Use automatic speaker count or specify the known count, then choose **Analyze Speakers**.
+
+The bundled worker runs on CPU with two threads and accepts recordings up to two hours. Each transcript phrase receives the speaker with the most overlapping speech; a phrase containing multiple speakers remains approximate. Live timestamps represent phrase completion, so live labels are less precise than file imports. Separate live recording runs must be combined into an audio timeline that matches the full transcript. Rename speaker labels before making other draft edits, then save the derived text and/or speaker JSON. Closing the panel or pressing **Cancel** terminates the worker, escalating to a forced stop if required. Silence produces no speaker turns.
+
+### GPU transcription
+
+Under **Settings › Speech Recognition**, select **Whisper** and choose **Processing**:
+
+- **Neural Engine + GPU (recommended)** uses WhisperKit's default Core ML compute settings: Neural Engine with CPU fallback for recognition and GPU with CPU fallback for audio features.
+- **GPU + CPU** allows Core ML to use the graphics processor for all three model stages, with CPU fallback where needed.
+- **CPU only** disables hardware acceleration for those stages.
+
+Changing the setting reloads the model for the next transcription. Actual GPU use depends on Core ML, the model and the Mac's hardware; this is a compute preference rather than a promise that every operation runs on the GPU. Ollama manages acceleration for its own language and embedding models separately.
 
 ## Build from source
 

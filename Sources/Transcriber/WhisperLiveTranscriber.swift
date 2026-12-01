@@ -30,6 +30,7 @@ final class WhisperLiveTranscriber: SpeechTranscribing {
     private let language: String?
     private let swissSpelling: Bool
     private let parameters: WhisperParameters
+    private let glossary: [String]
     private let converter = BufferConverter(outputFormat: LiveTranscriber.speechFormat)
     private static let sampleRate = LiveTranscriber.speechFormat.sampleRate
 
@@ -62,11 +63,12 @@ final class WhisperLiveTranscriber: SpeechTranscribing {
     /// Below this level a block counts as silence.
     private let speechLevel: Float
 
-    init(engine: WhisperEngine = .shared, locale: Locale, parameters: WhisperParameters = .standard) {
+    init(engine: WhisperEngine = .shared, locale: Locale, parameters: WhisperParameters = .standard, glossary: [String] = []) {
         self.engine = engine
         language = WhisperEngine.languageCode(for: locale)
         swissSpelling = locale.region?.identifier == "CH"
         self.parameters = parameters
+        self.glossary = glossary
         pauseInterval = parameters.pauseInterval
         maxSegmentDuration = parameters.maxPhraseDuration
         speechLevel = parameters.speechLevel
@@ -201,7 +203,7 @@ final class WhisperLiveTranscriber: SpeechTranscribing {
         if stoppable { shouldStop = { flag.isSet } }
         worker = Task { @MainActor [weak self] in
             let text = try? await engine.transcribe(audio, language: language, swissSpelling: swissSpelling,
-                                                    wordTimestamps: false, parameters: parameters,
+                                                    wordTimestamps: false, parameters: parameters, glossary: glossary,
                                                     shouldStop: shouldStop)?.text
             guard let self else { return }
             self.worker = nil

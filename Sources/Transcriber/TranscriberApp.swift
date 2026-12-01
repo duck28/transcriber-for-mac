@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.appearance.apply()
+        UpdateChecker.shared.checkOnLaunch()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -39,6 +40,9 @@ private struct TranscriberCommands: Commands {
     @ObservedObject var model: TranscriptionModel
 
     var body: some Commands {
+        CommandGroup(replacing: .help) {
+            Button("Check for Updates…") { Task { await UpdateChecker.shared.check(manual: true) } }
+        }
         CommandGroup(replacing: .newItem) {
             Button("New Transcript") { model.newTranscript() }
                 .keyboardShortcut("n")
