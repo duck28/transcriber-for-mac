@@ -55,7 +55,9 @@ struct LocalAIClient {
         guard let modelInfo = info["model_info"] as? [String: Any], !modelInfo.isEmpty else {
             throw LocalAIError.message("No local model weights were found. Download this model in Ollama first.")
         }
-        return info["modified_at"] as? String ?? String(data: try JSONSerialization.data(withJSONObject: modelInfo, options: .sortedKeys), encoding: .utf8) ?? name
+        if let modified = info["modified_at"] as? String { return modified }
+        let data = try JSONSerialization.data(withJSONObject: modelInfo, options: .sortedKeys)
+        return String(data: data, encoding: .utf8) ?? name
     }
 
     func chat(model: String, instruction: String, content: String, format: [String: Any]? = nil) async throws -> String {
