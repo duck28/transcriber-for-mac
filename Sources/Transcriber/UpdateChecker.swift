@@ -13,7 +13,7 @@ final class UpdateChecker: ObservableObject {
     @Published var dismissed = false
     private var checkedOnLaunch = false
     private var releaseURL: URL?
-    var currentVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0" }
+    var currentVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1" }
 
     func checkOnLaunch() {
         guard !checkedOnLaunch else { return }

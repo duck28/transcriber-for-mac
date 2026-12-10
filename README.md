@@ -36,7 +36,7 @@ macOS ties privacy permissions (microphone, system audio, speech recognition) to
 Every release file is attested by the GitHub Actions run that built it ([build provenance](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)). With the [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify Transcriber-1.4.0-mac-arm64.dmg --repo duck28/transcriber-for-mac
+gh attestation verify Transcriber-1.4.1-mac-arm64.dmg --repo duck28/transcriber-for-mac
 ```
 
 ## First run
