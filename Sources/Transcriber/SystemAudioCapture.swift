@@ -19,6 +19,11 @@ final class SystemAudioCapture: AudioCapture {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
+    private var rateListener: AudioObjectPropertyListenerBlock?
+    private static var rateAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyNominalSampleRate,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
     private let ioQueue = DispatchQueue(label: "Transcriber.SystemAudioCapture", qos: .userInitiated)
 
     /// `onBuffer` runs on a background queue. The buffer is only valid for the duration of the call.
@@ -34,10 +39,7 @@ final class SystemAudioCapture: AudioCapture {
 
             try check(AudioHardwareCreateProcessTap(description, &tapID), "Creating the system audio tap")
 
-            var streamDescription = try Self.readProperty(tapID, kAudioTapPropertyFormat, as: AudioStreamBasicDescription())
-            guard let format = AVAudioFormat(streamDescription: &streamDescription) else {
-                throw CaptureError.unsupportedFormat
-            }
+            let tapDescription = try Self.readProperty(tapID, kAudioTapPropertyFormat, as: AudioStreamBasicDescription())
 
             // The aggregate device provides the clock; its main sub-device is the current output device.
             let outputUID = try Self.defaultOutputDeviceUID()
@@ -57,8 +59,30 @@ final class SystemAudioCapture: AudioCapture {
             try check(AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &aggregateID),
                       "Creating the aggregate audio device")
 
+            // The tap reports its own rate (usually 48 kHz), but its samples arrive at the aggregate device's clock,
+            // which is the output device's: 16 kHz for a Bluetooth headset in call mode. Labelling those samples
+            // with the tap's rate made recordings play 3× too fast and fed Whisper distorted audio.
+            let aggregate = aggregateID
+            func currentFormat() -> AVAudioFormat? {
+                let rate = (try? Self.readProperty(aggregate, kAudioDevicePropertyNominalSampleRate, as: Float64(0))) ?? 0
+                var description = tapDescription
+                if rate > 0 { description.mSampleRate = rate }
+                return AVAudioFormat(streamDescription: &description)
+            }
+            guard let initialFormat = currentFormat() else { throw CaptureError.unsupportedFormat }
+            // Read and replaced only on `ioQueue` once capture runs (the headset can switch modes mid-recording).
+            let format = FormatBox(initialFormat)
+            let listener: AudioObjectPropertyListenerBlock = { _, _ in
+                if let updated = currentFormat() { format.value = updated }
+            }
+            var rateAddress = Self.rateAddress
+            try check(AudioObjectAddPropertyListenerBlock(aggregateID, &rateAddress, ioQueue, listener),
+                      "Watching the audio sample rate")
+            rateListener = listener
+
             try check(AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, ioQueue) { _, inputData, _, _, _ in
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: inputData, deallocator: nil) else { return }
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: format.value, bufferListNoCopy: inputData,
+                                                    deallocator: nil) else { return }
                 onBuffer(buffer)
             }, "Registering the audio callback")
 
@@ -71,6 +95,10 @@ final class SystemAudioCapture: AudioCapture {
 
     func stop() {
         if aggregateID != kAudioObjectUnknown {
+            if let rateListener {
+                var rateAddress = Self.rateAddress
+                AudioObjectRemovePropertyListenerBlock(aggregateID, &rateAddress, ioQueue, rateListener)
+            }
             if let ioProcID {
                 AudioDeviceStop(aggregateID, ioProcID)
                 AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
@@ -81,6 +109,7 @@ final class SystemAudioCapture: AudioCapture {
             AudioHardwareDestroyProcessTap(tapID)
         }
         ioProcID = nil
+        rateListener = nil
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
@@ -131,4 +160,10 @@ final class SystemAudioCapture: AudioCapture {
         guard status == noErr else { throw CaptureError.coreAudio("Reading audio property \(selector)", status) }
         return value
     }
+}
+
+/// The capture format, shared between the audio callback and the sample-rate listener (both on `ioQueue`).
+private final class FormatBox: @unchecked Sendable {
+    var value: AVAudioFormat
+    init(_ value: AVAudioFormat) { self.value = value }
 }
