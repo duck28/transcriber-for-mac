@@ -8,9 +8,10 @@ struct ContentView: View {
     @State private var showsLocalAI = false
     @State private var localAIMode = "Notes"
     @State private var revealSegment: UUID?
-    @ObservedObject private var updater = UpdateChecker.shared
-    @StateObject private var aiWorkspace = LocalAIWorkspace()
-    @StateObject private var speakerWorkspace = LocalSpeakers()
+    // Kept without observing them: their status updates would otherwise redraw the whole transcript.
+    // LocalAIView observes them itself, and UpdateNotice observes the update checker.
+    @State private var aiWorkspace = LocalAIWorkspace()
+    @State private var speakerWorkspace = LocalSpeakers()
 
     /// Whether new text scrolls into view: only while the transcript is scrolled to the end.
     @State private var followsNewText = true
@@ -249,7 +250,9 @@ struct ContentView: View {
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity)
             .background {
-                TranscriptScrollObserver { followsNewText = $0 }
+                TranscriptScrollObserver { isAtEnd in
+                    if followsNewText != isAtEnd { followsNewText = isAtEnd }
+                }
             }
         }
         .overlay {
@@ -335,11 +338,7 @@ struct ContentView: View {
     @ViewBuilder
     private var notices: some View {
         VStack(spacing: 8) {
-            if updater.updateAvailable && !updater.dismissed {
-                NoticeCard(text: "Transcriber \(updater.latestVersion ?? "") is available.",
-                           systemImage: "arrow.down.circle.fill", tint: .blue,
-                           onClose: { updater.dismissed = true }, action: ("View Release", updater.openRelease))
-            }
+            UpdateNotice()
             if let activity = model.activity {
                 ActivityCard(activity: activity, onCancel: model.cancelImport)
             }
@@ -528,6 +527,19 @@ struct ContentView: View {
 }
 
 // MARK: - Pieces
+
+/// Shown when a newer release is available.
+private struct UpdateNotice: View {
+    @ObservedObject private var updater = UpdateChecker.shared
+
+    var body: some View {
+        if updater.updateAvailable && !updater.dismissed {
+            NoticeCard(text: "Transcriber \(updater.latestVersion ?? "") is available.",
+                       systemImage: "arrow.down.circle.fill", tint: .blue,
+                       onClose: { updater.dismissed = true }, action: ("View Release", updater.openRelease))
+        }
+    }
+}
 
 private struct SegmentRow: View {
     /// nil for the text that is still being recognized.

@@ -195,6 +195,8 @@ final class TranscriptionModel: ObservableObject {
     private var transcriber: SpeechTranscribing?
     private var recorder: AudioRecorder?
     private var lastSoundAt = Date()
+    private var levelPeak: Float = 0
+    private var levelPublishedAt = Date.distantPast
     private var lastAutosaveError: String?
     /// Set once the user agreed to close, so the window and the app don't both ask.
     private var closeApproved = false
@@ -352,8 +354,10 @@ final class TranscriptionModel: ObservableObject {
             activity = previous
             refreshWhisperModel()
         }
+        // A downloaded model may already be loading in the background (Settings or launch); then no progress
+        // arrives here, so say up front that Core ML may need minutes to prepare it, as for the Neural Engine.
         activity = WhisperEngine.isDownloaded(source)
-            ? Activity(title: "Loading the Whisper model…")
+            ? Activity(title: "Preparing the Whisper model for this Mac (the first time can take a few minutes)…")
             : Activity(title: "Downloading the Whisper model…", progress: 0)
         try await WhisperEngine.shared.prepare(source) { progress in
             Task { @MainActor [weak self] in
@@ -467,6 +471,7 @@ final class TranscriptionModel: ObservableObject {
         isRunning = false
         runStartedAt = nil
         level = 0
+        levelPeak = 0
         silentTooLong = false
         if let finishing {
             finishing.stop(completion: { completion?() })
@@ -477,11 +482,18 @@ final class TranscriptionModel: ObservableObject {
 
     private func updateLevel(_ newLevel: Float) {
         guard isRunning else { return }
-        level = newLevel
         let now = Date()
         if newLevel > 0.0005 { lastSoundAt = now }
         // A denied audio permission delivers pure silence instead of an error.
-        silentTooLong = now.timeIntervalSince(lastSoundAt) > 10
+        let silent = now.timeIntervalSince(lastSoundAt) > 10
+        if silent != silentTooLong { silentTooLong = silent }
+        // Every published change redraws the window, transcript included, and levels arrive per audio buffer.
+        // Publish the loudest level at most 20 times a second, which is all the waveform shows.
+        levelPeak = max(levelPeak, newLevel)
+        guard now.timeIntervalSince(levelPublishedAt) >= 0.05 else { return }
+        level = levelPeak
+        levelPeak = 0
+        levelPublishedAt = now
     }
 
     private static func liveTitle() -> String {

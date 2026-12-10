@@ -1,7 +1,7 @@
 import Foundation
 import WhisperKit
 
-enum WhisperCompute: String, CaseIterable, Identifiable, Sendable {
+enum WhisperCompute: String, CaseIterable, Identifiable, Hashable, Sendable {
     case automatic, gpu, cpu
     var id: Self { self }
     var title: String {
@@ -131,7 +131,7 @@ actor WhisperEngine {
     static let shared = WhisperEngine()
 
     /// Where a model comes from: a Hugging Face repository and the model's folder in it.
-    struct ModelSource: Equatable, Sendable {
+    struct ModelSource: Hashable, Sendable {
         var repo: String
         var variant: String
         var compute: WhisperCompute = .automatic
@@ -154,7 +154,15 @@ actor WhisperEngine {
     }
 
     private var loaded: (source: ModelSource, kit: WhisperKit)?
-    private var loading: (source: ModelSource, task: Task<WhisperKit, Error>)?
+    /// Loads in progress, one per model and processor choice; callers asking for the same one share it.
+    private var loads: [ModelSource: Task<WhisperKit, Error>] = [:]
+    /// The model asked for last. A load that finishes after the user picked another one doesn't replace it.
+    private var wanted: ModelSource?
+    /// The tokenized glossary prompt, kept because live previews ask for it every second.
+    private var promptCache: (glossary: [String], tokens: [Int])?
+    /// Room for the glossary in Whisper's 224-token context, leaving most of it for the recognized text.
+    /// (WhisperKit would otherwise keep the last 111 prompt tokens, dropping the first terms.)
+    private static let maxPromptTokens = 64
 
     /// ~/Library/Application Support/Transcriber/Whisper
     static var modelsFolder: URL {
@@ -182,9 +190,10 @@ actor WhisperEngine {
     /// Downloads (first time only) and loads the model. `onProgress` gets the download progress (0...1),
     /// then nil while the model is being prepared for this Mac, which can take a few minutes the first time.
     func prepare(_ source: ModelSource, onProgress: @escaping @Sendable (Double?) -> Void = { _ in }) async throws {
+        wanted = source
         if loaded?.source == source { return }
-        if let loading, loading.source == source {
-            _ = try await Self.value(of: loading.task)
+        if let running = loads[source] {
+            try await finish(running, for: source)
             return
         }
         let task = Task { () throws -> WhisperKit in
@@ -204,11 +213,24 @@ actor WhisperEngine {
             _ = try? await kit.transcribe(audioArray: [Float](repeating: 0, count: WhisperKit.sampleRate))
             return kit
         }
-        loading = (source, task)
-        defer { if loading?.source == source { loading = nil } }
-        let kit = try await Self.value(of: task)
-        // Only one model stays in memory.
-        loaded = (source, kit)
+        loads[source] = task
+        try await finish(task, for: source)
+    }
+
+    /// Waits for a load and keeps its model if it's still the one asked for. Only one model stays in memory.
+    private func finish(_ task: Task<WhisperKit, Error>, for source: ModelSource) async throws {
+        let kit: WhisperKit
+        do {
+            kit = try await Self.value(of: task)
+        } catch {
+            if loads[source] == task { loads[source] = nil }
+            throw error
+        }
+        if loads[source] == task { loads[source] = nil }
+        if wanted == source, loaded?.source != source {
+            loaded = (source, kit)
+            promptCache = nil
+        }
     }
 
     /// Waits for `task`, cancelling it if the caller is cancelled (which stops a download).
@@ -236,8 +258,13 @@ actor WhisperEngine {
                                       noSpeechThreshold: parameters.noSpeechThreshold,
                                       chunkingStrategy: .none)
         if !glossary.isEmpty, let tokenizer = kit.tokenizer {
-            // Whisper's conditioning context is bounded, keeping the earliest user-provided terms first.
-            options.promptTokens = Array(tokenizer.encode(text: glossary.joined(separator: ", ")).prefix(180))
+            if promptCache?.glossary != glossary {
+                // Text tokens only (the tokenizer adds special tokens), keeping the earliest terms the user listed.
+                let tokens = tokenizer.encode(text: " " + glossary.joined(separator: ", "))
+                    .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+                promptCache = (glossary, Array(tokens.prefix(Self.maxPromptTokens)))
+            }
+            options.promptTokens = promptCache?.tokens
         }
         let results = try await kit.transcribe(audioArray: samples, decodeOptions: options,
                                                callback: shouldStop.map { stop in { _ in stop() ? false : nil } })
