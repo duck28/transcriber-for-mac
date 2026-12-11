@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The transcript folder on the left of the window, like the left page of an open book: make folders, rename
 /// (Return), move by dragging onto a folder or with Move To, and move to the Trash (⌘⌫). Double-click opens a file.
@@ -34,8 +35,8 @@ struct TranscriptSidebar: View {
                 return .handled
             }
             // Dropping on the empty space below the items moves into the transcript folder itself.
-            .dropDestination(for: URL.self) { urls, _ in
-                move(urls, into: model.saveFolder)
+            .onDrop(of: [.url], isTargeted: nil) { providers in
+                handleDrop(providers, into: model.saveFolder)
             }
             .overlay {
                 if let emptyMessage {
@@ -119,20 +120,19 @@ struct TranscriptSidebar: View {
             }
         }
         .padding(.vertical, 1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
         .background(isDropTarget(item) ? Color.accentColor.opacity(0.25) : .clear,
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         .tag(item.url)
         .help(isCurrent(item) ? "\(item.name) (the open transcript)" : item.name)
-        .draggable(item.url)
+        // Use NSItemProvider with .url rather than .draggable(URL)/.dropDestination(for: URL.self):
+        // binaries linked with LC_BUILD_VERSION sdk 14.4 receive an empty [URL] array from URL Transferable
+        // drops on newer macOS versions, while .fileURL delivers a temporary SwiftUI drag cache copy.
+        .onDrag { NSItemProvider(object: item.url as NSURL) }
         // Dropping on a file moves into the folder it's in.
-        .dropDestination(for: URL.self) { urls, _ in
-            move(urls, into: item.isFolder ? item.url : item.url.deletingLastPathComponent())
-        } isTargeted: { targeted in
-            if targeted {
-                dropTarget = item.isFolder ? item.url : nil
-            } else if dropTarget == item.url {
-                dropTarget = nil
-            }
+        .onDrop(of: [.url], isTargeted: dropHighlight(for: item)) { providers in
+            handleDrop(providers, into: item.isFolder ? item.url : item.url.deletingLastPathComponent())
         }
     }
 
@@ -152,6 +152,36 @@ struct TranscriptSidebar: View {
 
     private func isDropTarget(_ item: TranscriptFolder.Item) -> Bool {
         item.isFolder && dropTarget == item.url
+    }
+
+    private func dropHighlight(for item: TranscriptFolder.Item) -> Binding<Bool> {
+        Binding(
+            get: { dropTarget == item.url },
+            set: { targeted in
+                if targeted {
+                    dropTarget = item.isFolder ? item.url : nil
+                } else if dropTarget == item.url {
+                    dropTarget = nil
+                }
+            }
+        )
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider], into folder: URL) -> Bool {
+        let typeID = UTType.url.identifier
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(typeID) }
+        guard !matching.isEmpty else { return false }
+        for provider in matching {
+            _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+                guard let data,
+                      let string = String(data: data, encoding: .utf8),
+                      let url = URL(string: string) else { return }
+                DispatchQueue.main.async {
+                    _ = move([url], into: folder)
+                }
+            }
+        }
+        return true
     }
 
     private func expansion(of url: URL) -> Binding<Bool> {
