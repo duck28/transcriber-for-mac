@@ -3,11 +3,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// The transcript folder on the left of the window, like the left page of an open book: make folders, rename
-/// (Return), move by dragging onto a folder or with Move To, and move to the Trash (⌘⌫). Double-click opens a file.
+/// (Return), move by dragging onto a folder or with Move To, and move to the Trash (⌘⌫).
+/// Selecting a text transcript opens it in the main window.
 struct TranscriptSidebar: View {
     @EnvironmentObject private var model: TranscriptionModel
     @State private var items: [TranscriptFolder.Item] = []
     @State private var loadError: String?
+    @State private var folderReload: Task<Void, Never>?
+    @State private var pendingNewFolder: URL?
     @State private var expanded: Set<URL> = []
     @State private var selection: URL?
     @State private var renaming: URL?
@@ -25,6 +28,11 @@ struct TranscriptSidebar: View {
                 menu(for: urls.first)
             } primaryAction: { urls in
                 if let url = urls.first { open(url) }
+            }
+            .onChange(of: selection) { _, url in
+                guard renaming == nil, let url, let item = findItem(at: url), !item.isFolder,
+                      PlainTextTranscript.supports(item.url) else { return }
+                showTextTranscript(item.url)
             }
             .onDeleteCommand {
                 if let selection { delete(selection) }
@@ -56,8 +64,18 @@ struct TranscriptSidebar: View {
         }
         .background(.background.secondary)
         .onAppear(perform: reload)
+        .onDisappear {
+            folderReload?.cancel()
+            folderReload = nil
+        }
+        .onChange(of: model.transcriptID) { selectCurrentTranscript() }
         .onChange(of: model.folderVersion) { reload() }
-        .onChange(of: model.saveFolder) { reload() }
+        .onChange(of: model.saveFolder) {
+            items = []
+            selection = nil
+            pendingNewFolder = nil
+            reload()
+        }
         // Pick up changes made in Finder.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
     }
@@ -89,6 +107,7 @@ struct TranscriptSidebar: View {
     }
 
     private var emptyMessage: String? {
+        if items.isEmpty, folderReload != nil { return "Loading transcripts…" }
         if let loadError { return "Couldn't open the transcript folder: \(loadError)" }
         return items.isEmpty ? "No transcripts yet. They're saved here automatically." : nil
     }
@@ -106,15 +125,17 @@ struct TranscriptSidebar: View {
     }
 
     private func row(_ item: TranscriptFolder.Item) -> some View {
-        HStack(spacing: 6) {
+        let current = isCurrent(item)
+        let isRenaming = renaming.map { TranscriptFolder.samePath($0, item.url) } ?? false
+        let label = HStack(spacing: 6) {
             Image(systemName: icon(for: item))
                 .foregroundStyle(item.isFolder ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                 .frame(width: 16)
-            if let renaming, TranscriptFolder.samePath(renaming, item.url) {
+            if isRenaming {
                 RenameField(name: item.name) { finishRename(item, newName: $0) }
             } else {
                 Text(item.name)
-                    .fontWeight(isCurrent(item) ? .semibold : .regular)
+                    .fontWeight(current ? .semibold : .regular)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -122,10 +143,18 @@ struct TranscriptSidebar: View {
         .padding(.vertical, 1)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+        return Group {
+            if !isRenaming && !item.isFolder && PlainTextTranscript.supports(item.url) {
+                Button { showTextTranscript(item.url) } label: { label }
+                    .buttonStyle(.plain)
+            } else {
+                label
+            }
+        }
         .background(isDropTarget(item) ? Color.accentColor.opacity(0.25) : .clear,
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         .tag(item.url)
-        .help(isCurrent(item) ? "\(item.name) (the open transcript)" : item.name)
+        .help(current ? "\(item.name) (the open transcript)" : item.name)
         // Use NSItemProvider with .url rather than .draggable(URL)/.dropDestination(for: URL.self):
         // binaries linked with LC_BUILD_VERSION sdk 14.4 receive an empty [URL] array from URL Transferable
         // drops on newer macOS versions, while .fileURL delivers a temporary SwiftUI drag cache copy.
@@ -139,7 +168,7 @@ struct TranscriptSidebar: View {
     private func icon(for item: TranscriptFolder.Item) -> String {
         if item.isFolder { return expanded.contains(item.url) ? "folder.fill" : "folder" }
         switch item.url.pathExtension.lowercased() {
-        case "txt": return "doc.text"
+        case "txt", "text", "md", "markdown": return "doc.text"
         case "srt", "vtt", "fcpxml": return "captions.bubble"
         case "m4a", "mp3", "wav", "aac", "flac", "aif", "aiff", "caf", "mp4", "mov", "m4v": return "waveform"
         default: return "doc"
@@ -147,7 +176,7 @@ struct TranscriptSidebar: View {
     }
 
     private func isCurrent(_ item: TranscriptFolder.Item) -> Bool {
-        model.savedURL.map { TranscriptFolder.samePath($0, item.url) } ?? false
+        model.currentTranscriptURL.map { TranscriptFolder.samePath($0, item.url) } ?? false
     }
 
     private func isDropTarget(_ item: TranscriptFolder.Item) -> Bool {
@@ -199,7 +228,11 @@ struct TranscriptSidebar: View {
             if item.isFolder {
                 Button("New Folder Inside", systemImage: "folder.badge.plus") { newFolder(in: item.url) }
             } else {
-                Button("Open", systemImage: "arrow.up.forward.app") { NSWorkspace.shared.open(item.url) }
+                if PlainTextTranscript.supports(item.url) {
+                    Button("Open in Transcriber", systemImage: "doc.text") { showTextTranscript(item.url) }
+                        .disabled(!model.isIdle)
+                }
+                Button("Open in Default App", systemImage: "arrow.up.forward.app") { NSWorkspace.shared.open(item.url) }
             }
             Button("Rename", systemImage: "pencil") { renaming = item.url }
             Button("Show in Finder", systemImage: "folder") {
@@ -248,7 +281,8 @@ struct TranscriptSidebar: View {
     private func findItem(at url: URL, in items: [TranscriptFolder.Item]? = nil) -> TranscriptFolder.Item? {
         for item in items ?? self.items {
             if TranscriptFolder.samePath(item.url, url) { return item }
-            if let children = item.children, let found = findItem(at: url, in: children) { return found }
+            if let children = item.children, TranscriptFolder.isInside(url, item.url),
+               let found = findItem(at: url, in: children) { return found }
         }
         return nil
     }
@@ -256,12 +290,34 @@ struct TranscriptSidebar: View {
     // MARK: - Changes
 
     private func reload() {
-        do {
-            items = try TranscriptFolder.items(in: model.saveFolder)
-            loadError = nil
-        } catch {
-            items = []
-            loadError = error.localizedDescription
+        folderReload?.cancel()
+        let folder = model.saveFolder
+        let previous = items
+        let scan = Task.detached(priority: .utility) { () throws -> [TranscriptFolder.Item]? in
+            let updated = try TranscriptFolder.items(in: folder)
+            return updated == previous ? nil : updated
+        }
+        folderReload = Task {
+            let result = await withTaskCancellationHandler {
+                await scan.result
+            } onCancel: {
+                scan.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            folderReload = nil
+            switch result {
+            case let .success(updated):
+                if let updated { items = updated }
+                loadError = nil
+                if let pendingNewFolder, let item = findItem(at: pendingNewFolder) {
+                    self.pendingNewFolder = nil
+                    selection = item.url
+                    renaming = item.url
+                }
+            case let .failure(error):
+                items = []
+                loadError = error.localizedDescription
+            }
         }
     }
 
@@ -274,10 +330,8 @@ struct TranscriptSidebar: View {
     private func newFolder(in parent: URL) {
         guard let folder = model.createFolder(in: parent) else { return }
         if !TranscriptFolder.samePath(parent, model.saveFolder) { expanded.insert(parent) }
+        pendingNewFolder = folder
         reload()
-        let url = findItem(at: folder)?.url ?? folder
-        selection = url
-        renaming = url
     }
 
     private func finishRename(_ item: TranscriptFolder.Item, newName: String?) {
@@ -304,11 +358,27 @@ struct TranscriptSidebar: View {
         expanded = expanded.filter { !TranscriptFolder.samePath($0, url) && !TranscriptFolder.isInside($0, url) }
     }
 
-    /// Double-click: opens a file, or opens and closes a folder.
+    private func selectCurrentTranscript() {
+        selection = model.currentTranscriptURL.flatMap { findItem(at: $0)?.url }
+    }
+
+    private func showTextTranscript(_ url: URL) {
+        // A double-click may also select the row, so avoid reopening the same transcript.
+        guard !model.isTranscriptFile(url) else { return }
+        if !model.openTextTranscript(url, completion: { opened in
+            if !opened, selection == url { selectCurrentTranscript() }
+        }) {
+            if selection == url { selectCurrentTranscript() }
+        }
+    }
+
+    /// Double-click toggles folders and opens other files in their default app.
     private func open(_ url: URL) {
         guard let item = findItem(at: url) else { return }
         if item.isFolder {
             if expanded.contains(item.url) { expanded.remove(item.url) } else { expanded.insert(item.url) }
+        } else if PlainTextTranscript.supports(item.url) {
+            showTextTranscript(item.url)
         } else {
             NSWorkspace.shared.open(item.url)
         }

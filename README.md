@@ -36,7 +36,7 @@ macOS ties privacy permissions (microphone, system audio, speech recognition) to
 Every release file is attested by the GitHub Actions run that built it ([build provenance](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)). With the [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify Transcriber-1.4.1-mac-arm64.dmg --repo duck28/transcriber-for-mac
+gh attestation verify Transcriber-1.4.2-mac-arm64.dmg --repo duck28/transcriber-for-mac
 ```
 
 ## First run
@@ -48,16 +48,18 @@ gh attestation verify Transcriber-1.4.1-mac-arm64.dmg --repo duck28/transcriber-
 ## Features
 
 - **Source:** the toolbar picker switches between *System Audio* and any microphone or audio interface. Microphones need the Microphone permission, which macOS asks for the first time you use one.
-- **Transcripts folder:** the sidebar button (⌃⌘S) opens the save folder on the left of the window, which grows by the pane's width so the transcript keeps its size. Make folders, rename (Return), move by dragging onto a folder or with **Move To**, and move items to the Trash (⌘⌫). Double-click opens a file. Moving or renaming the open transcript's file keeps auto-save writing to it.
+- **Transcripts folder:** the sidebar button (⌃⌘S) opens the save folder on the left of the window, which grows by the pane's width so the transcript keeps its size. Make folders, rename (Return), move by dragging onto a folder or with **Move To**, and move items to the Trash (⌘⌫). Select a text transcript to open it in Transcriber. Double-click other files to open them in their default app. Moving or renaming a transcript created in Transcriber keeps auto-save writing to it.
 - **Naming a transcript:** click the window title, or choose **File › Rename Transcript…**. The saved file is renamed along with the subtitles and audio next to it. With nothing transcribed yet, this names the next transcript.
 - **Reading back:** scroll up while text is coming in and the view stays where you are, including during partial updates. Scroll to the bottom or choose **Latest** to follow new text again. **Latest** stays available after transcription stops.
+- **Open an existing transcript:** choose **File › Open Transcript…** (⌘O), select a text transcript in the sidebar, or drag a plain-text or Markdown file into the transcript area. Open **Local AI** to create notes, ask questions, clean up, or translate that text. Opening a file leaves it intact. Speaker analysis still needs an audio-based transcript and matching audio.
+- **Menu bar controls:** turn on **Settings › Menu Bar › Show Transcriber in the menu bar**. Use the waveform icon to start or stop transcription, open Transcriber or a text transcript, copy the current transcript, or open Local AI. Closing the main window leaves Transcriber running when this option is on.
 - **Local AI:** the **Local AI** toolbar button creates meeting notes with validated source references, answers questions about this transcript or searches your transcript folder with local embeddings, and produces editable cleaned-up or translated drafts. Original transcripts stay intact. See [setup and limits](#local-ai-setup).
 - **Recognition glossary:** add names and technical terms, one per line, in Settings. They become recognition hints for Apple Speech and Whisper, including live audio and imports.
 - **Speaker labels:** optional local sherpa-onnx diarization labels the transcript from matching audio. Rename speakers, edit the derived draft, and export both text and time ranges as JSON. See [speaker setup](#speaker-labels).
 - **Updates:** Transcriber checks its public GitHub releases when it starts. Disable this in Settings, or check manually under **Help › Check for Updates…**. Available updates open their release page when you choose; installation remains manual.
 - **Auto-save:** transcripts are saved after every segment to `~/Documents/Transcriber` (you can change the folder or turn auto-save off in Settings, ⌘,). The footer shows the file; click it to reveal it in Finder. **Save As…** (⇧⌘S) saves to a file you choose, and auto-save then keeps writing to that file.
 - **Save Audio:** with the toolbar toggle on, the audio is saved as an `.m4a` file next to the transcript.
-- **Close warning:** if transcription or an import is still running, or a transcript isn't saved, Transcriber asks before the window closes or the app quits.
+- **Close warning:** if transcription or an import is still running, or a transcript isn't saved, Transcriber asks before quitting. It also asks before closing the main window when the optional menu bar item is off.
 - **Recordings and voice memos:** choose **Import › Audio File…** (⌘O), or drop a file onto the window. Audio and video files both work. To use a voice memo, drag it out of the Voice Memos app into Finder first, or use Share › Save to Files.
 - **YouTube:** **Import › YouTube Video…** (⇧⌘Y) uses the video's captions in the selected language. If the video has none, or you choose to, it downloads the audio and transcribes it on your Mac. This needs a current [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`pip3 install -U "yt-dlp[default]"` or `brew install yt-dlp`). If there are several copies, Transcriber uses the newest one; it shows a warning and the update command if that copy is out of date. yt-dlp also needs a JavaScript runtime for YouTube: Deno is used automatically, and Node or Bun are passed to it if installed. With **Save Audio** on, the audio is kept even when captions were used.
 - **Narrator mode (subtitles):** turn on **Narrator Mode** in the toolbar (⇧⌘N), then drop or import a voiceover. It's turned into subtitles timed to each word: new subtitles start at sentence ends and pauses, with up to 2 lines of 42 characters (or 1 line of 32 for short-form video; see Settings). An `.srt` is saved next to the transcript automatically. **Export Subtitles** offers:

@@ -4,7 +4,7 @@ import Foundation
 /// (Moving to the Trash asks first, so it lives in `TranscriptionModel.deleteItem`.)
 enum TranscriptFolder {
     /// A file or folder in the transcript folder.
-    struct Item: Identifiable, Hashable {
+    struct Item: Identifiable, Hashable, Sendable {
         let url: URL
         let isFolder: Bool
         /// What's in a folder; nil for files.
@@ -30,14 +30,28 @@ enum TranscriptFolder {
 
     /// Everything in `folder` at any depth, folders first, each sorted by name like Finder. Creates the folder.
     static func items(in folder: URL) throws -> [Item] {
-        let fileManager = FileManager.default
-        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        let urls = try fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
-                                                       options: [.skipsHiddenFiles])
-        return urls.map { url -> Item in
-            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-            let isFolder = values?.isDirectory == true && values?.isPackage != true
-            return Item(url: url, isFolder: isFolder, children: isFolder ? ((try? items(in: url)) ?? []) : nil)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return try list(folder)
+    }
+
+    private static func list(_ folder: URL) throws -> [Item] {
+        try Task.checkCancellation()
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
+        let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
+                                                               options: [.skipsHiddenFiles])
+        return try urls.map { url -> Item in
+            try Task.checkCancellation()
+            let values = try? url.resourceValues(forKeys: keys)
+            // A linked directory may point back to this folder or another ancestor.
+            let isFolder = values?.isDirectory == true && values?.isPackage != true && values?.isSymbolicLink != true
+            let children: [Item]?
+            if isFolder {
+                children = (try? list(url)) ?? []
+                try Task.checkCancellation()
+            } else {
+                children = nil
+            }
+            return Item(url: url, isFolder: isFolder, children: children)
         }
         .sorted { a, b in
             a.isFolder != b.isFolder ? a.isFolder : a.name.localizedStandardCompare(b.name) == .orderedAscending

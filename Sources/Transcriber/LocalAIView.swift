@@ -17,7 +17,10 @@ struct LocalAIView: View {
     @State private var saveError: String?
     let onRevealSegment: (UUID) -> Void
 
-    private let modes = ["Notes", "Ask", "Clean up", "Translate", "Speakers"]
+    private var modes: [String] {
+        model.source == .textFile ? ["Notes", "Ask", "Clean up", "Translate"]
+                                  : ["Notes", "Ask", "Clean up", "Translate", "Speakers"]
+    }
     private var isSpeakers: Bool { mode == "Speakers" }
     private var panelSize: CGSize {
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1000, height: 900)
@@ -25,15 +28,6 @@ struct LocalAIView: View {
     }
     private var busy: Bool { workspace.isBusy || speakers.isBusy }
     private var output: Binding<String> { isSpeakers ? $speakers.result : $workspace.result }
-    private var snapshot: [AISource] {
-        model.segments.enumerated().flatMap { index, segment in
-            let parts = LocalAIWorkspace.chunks([segment.text], limit: 1800)
-            return parts.enumerated().map { part, text in
-                AISource(id: "S\(index + 1)" + (parts.count > 1 ? "P\(part + 1)" : ""),
-                         label: model.timestamp(for: segment), text: text, segmentID: segment.id)
-            }
-        }
-    }
 
     var body: some View {
         ScrollView {
@@ -194,7 +188,8 @@ struct LocalAIView: View {
             speakers.analyze(audio: audio, segments: model.segments, timestamps: model.segments.map { model.timestamp(for: $0) },
                              live: model.source == .live, count: speakerCount)
         } else {
-            workspace.generate(mode: mode, question: question, language: language, sources: snapshot,
+            workspace.generate(mode: mode, question: question, language: language,
+                               segments: model.segments, timing: model.transcriptTiming,
                                library: mode == "Ask" && searchLibrary ? model.saveFolder : nil)
         }
     }
@@ -208,7 +203,7 @@ struct LocalAIView: View {
     private func saveDraft() {
         let panel = NSSavePanel(); panel.allowedContentTypes = [.plainText]
         panel.nameFieldStringValue = (model.title.isEmpty ? "Transcript" : model.title) + "." + mode.lowercased().replacingOccurrences(of: " ", with: "-") + ".md"
-        panel.directoryURL = model.savedURL?.deletingLastPathComponent() ?? model.saveFolder
+        panel.directoryURL = model.currentTranscriptURL?.deletingLastPathComponent() ?? model.saveFolder
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard !isOriginal(url) else {
             saveError = "Choose a different file to preserve the original transcript."; return
@@ -230,9 +225,7 @@ struct LocalAIView: View {
     }
 
     private func isOriginal(_ url: URL) -> Bool {
-        guard let original = model.savedURL else { return false }
-        return url.resolvingSymlinksInPath().standardizedFileURL.path.caseInsensitiveCompare(
-            original.resolvingSymlinksInPath().standardizedFileURL.path) == .orderedSame
+        model.isTranscriptFile(url)
     }
 }
 

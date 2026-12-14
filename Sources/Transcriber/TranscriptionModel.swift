@@ -3,19 +3,22 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct TranscriptSegment: Identifiable {
+struct TranscriptSegment: Identifiable, Sendable {
     let id = UUID()
     /// Seconds since the live transcript started, or since the beginning of the imported media.
     let offset: TimeInterval
     let text: String
     /// When the segment ends; only known for subtitle cues.
     var end: TimeInterval? = nil
+    /// The literal timestamp from a text file, when the file supplies one.
+    var importedTimestamp: String? = nil
 }
 
-enum TranscriptSource: Equatable {
+enum TranscriptSource: Equatable, Sendable {
     case live
     case file(URL)
     case youtube(URL)
+    case textFile
     /// A voiceover turned into subtitles (narrator mode).
     case narration(URL)
 }
@@ -42,6 +45,44 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
+/// A transcript's timestamps can be formatted away from the UI after taking a snapshot.
+struct TranscriptTiming: Sendable {
+    let source: TranscriptSource
+    let startDate: Date
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    func timestamp(for segment: TranscriptSegment) -> String {
+        guard source != .live else {
+            return Self.timeFormatter.string(from: startDate.addingTimeInterval(segment.offset))
+        }
+        let seconds = Int(segment.offset)
+        let (hours, minutes) = (seconds / 3600, seconds / 60 % 60)
+        if case .narration = source {
+            let tenths = Int(segment.offset * 10) % 10
+            return hours > 0
+                ? String(format: "%d:%02d:%02d.%d", hours, minutes, seconds % 60, tenths)
+                : String(format: "%02d:%02d.%d", minutes, seconds % 60, tenths)
+        }
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, seconds % 60)
+            : String(format: "%02d:%02d", minutes, seconds % 60)
+    }
+
+    func displayTimestamp(for segment: TranscriptSegment) -> String? {
+        source == .textFile ? segment.importedTimestamp : timestamp(for: segment)
+    }
+}
+
+@MainActor
+final class AudioMeter: ObservableObject {
+    @Published var level: Float = 0
+}
+
 /// A file or YouTube import in progress.
 struct Activity: Equatable {
     var title: String
@@ -52,6 +93,7 @@ struct Activity: Equatable {
 @MainActor
 final class TranscriptionModel: ObservableObject {
     static let systemAudioSourceID = "system"
+    nonisolated static let menuBarPreference = "showsMenuBarItem"
 
     // MARK: Transcript
     /// Identifies a new transcript even when its segment count matches the previous one.
@@ -66,12 +108,21 @@ final class TranscriptionModel: ObservableObject {
     @Published private(set) var savedURL: URL?
     @Published private(set) var hasUnsavedChanges = false
     private var startDate = Date()
+    private var openedText: PlainTextTranscript?
+    private var openTextTask: Task<Void, Never>?
+    @Published private(set) var openingTranscriptURL: URL?
+    var openedTextURL: URL? { openedText?.url }
+    var currentTranscriptURL: URL? { savedURL ?? openedTextURL }
+    @Published var showLocalAI = false
 
     // MARK: Live transcription
     @Published private(set) var isRunning = false
+    @Published private(set) var isStartingRecording = false
+    @Published private(set) var isFinishingRecording = false
+    private var recordingStopCompletions: [() -> Void] = []
     /// When the current live run started, for the elapsed-time display.
     @Published private(set) var runStartedAt: Date?
-    @Published private(set) var level: Float = 0
+    let audioMeter = AudioMeter()
     @Published private(set) var silentTooLong = false
     @Published private(set) var inputDevices: [AudioInputDevice] = []
 
@@ -84,6 +135,7 @@ final class TranscriptionModel: ObservableObject {
 
     @Published private(set) var locales: [Locale] = []
     @Published private(set) var installedLocaleIDs: Set<String> = []
+    private var localeRefresh: Task<Void, Never>?
     @AppStorage("localeIdentifier") var localeIdentifier = Locale.current.identifier
     /// Names and technical terms used as recognition hints; never replacements for recognized text.
     @AppStorage("recognitionGlossary") var recognitionGlossary = ""
@@ -181,7 +233,8 @@ final class TranscriptionModel: ObservableObject {
         guard usesWhisper else { return installedLocaleIDs.contains(localeIdentifier) }
         return isWhisperModelDownloaded && WhisperEngine.languageCode(for: Locale(identifier: localeIdentifier)) != nil
     }
-    var isIdle: Bool { !isRunning && activity == nil }
+    var isIdle: Bool { !isRunning && !isStartingRecording && !isFinishingRecording && activity == nil }
+    var canToggleTranscription: Bool { isRunning || (isIdle && isSelectedLocaleInstalled) }
     var canStartNewTranscript: Bool { isIdle && !segments.isEmpty }
     var usesMicrophone: Bool { audioSourceID != Self.systemAudioSourceID }
     var selectedInputDevice: AudioInputDevice? { inputDevices.first { $0.uid == audioSourceID } }
@@ -200,12 +253,6 @@ final class TranscriptionModel: ObservableObject {
     private var lastAutosaveError: String?
     /// Set once the user agreed to close, so the window and the app don't both ask.
     private var closeApproved = false
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter
-    }()
 
     static var defaultSaveFolder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -235,11 +282,6 @@ final class TranscriptionModel: ObservableObject {
         refreshWhisperModel()
 
         refreshLocales()
-        if !locales.contains(where: { $0.identifier == localeIdentifier }) {
-            localeIdentifier = Self.preferredLocale(in: locales.filter { installedLocaleIDs.contains($0.identifier) })?.identifier
-                ?? locales.first?.identifier
-                ?? localeIdentifier
-        }
         refreshInputDevices()
         AudioInputDevice.observeChanges { [weak self] in
             MainActor.assumeIsolated { self?.refreshInputDevices() }
@@ -272,9 +314,21 @@ final class TranscriptionModel: ObservableObject {
     // MARK: - Languages
 
     func refreshLocales() {
-        let available = LiveTranscriber.availableLocales()
-        locales = available.all
-        installedLocaleIDs = available.installed
+        guard localeRefresh == nil else { return }
+        localeRefresh = Task { [weak self] in
+            let available = await Task.detached(priority: .utility) {
+                LiveTranscriber.availableLocales()
+            }.value
+            guard let self else { return }
+            defer { localeRefresh = nil }
+            if locales != available.all { locales = available.all }
+            if installedLocaleIDs != available.installed { installedLocaleIDs = available.installed }
+            if !locales.contains(where: { $0.identifier == localeIdentifier }) {
+                localeIdentifier = Self.preferredLocale(in: locales.filter { installedLocaleIDs.contains($0.identifier) })?.identifier
+                    ?? locales.first?.identifier
+                    ?? localeIdentifier
+            }
+        }
     }
 
     /// Opens System Settings › Keyboard, where Dictation languages (and their on-device models) are added.
@@ -394,26 +448,34 @@ final class TranscriptionModel: ObservableObject {
         }
     }
 
-    func start() async {
-        guard isIdle else { return }
-        errorMessage = nil
+    private func prepareRecording() async -> Bool {
+        isStartingRecording = true
+        defer { isStartingRecording = false }
         if usesWhisper {
             do {
                 try await prepareWhisper()
             } catch {
                 errorMessage = error.localizedDescription
-                return
+                return false
             }
         } else {
             guard await LiveTranscriber.requestAuthorization() else {
                 errorMessage = LiveTranscriber.TranscriberError.notAuthorized.errorDescription
-                return
+                return false
             }
         }
         if usesMicrophone, !(await MicrophoneCapture.requestAuthorization()) {
             errorMessage = MicrophoneCapture.CaptureError.notAuthorized.errorDescription
-            return
+            return false
         }
+        return true
+    }
+
+    func start() async {
+        guard isIdle else { return }
+        cancelTextOpen()
+        errorMessage = nil
+        guard await prepareRecording(), isIdle else { return }
         // Continue a live transcript after Stop; anything else starts a new one.
         if source != .live || segments.isEmpty {
             guard beginTranscript(title: Self.liveTitle(), source: .live) else { return }
@@ -462,22 +524,32 @@ final class TranscriptionModel: ObservableObject {
 
     /// `completion` runs once the last segment has been added (and auto-saved).
     func stop(completion: (() -> Void)? = nil) {
+        if let completion { recordingStopCompletions.append(completion) }
+        guard !isFinishingRecording else { return }
         capture?.stop()
         capture = nil
         recorder?.finish()
         recorder = nil
         let finishing = transcriber
-        transcriber = nil
+        isFinishingRecording = finishing != nil
         isRunning = false
         runStartedAt = nil
-        level = 0
+        audioMeter.level = 0
         levelPeak = 0
         silentTooLong = false
         if let finishing {
-            finishing.stop(completion: { completion?() })
+            finishing.stop { [weak self] in self?.recordingDidStop() }
         } else {
-            completion?()
+            recordingDidStop()
         }
+    }
+
+    private func recordingDidStop() {
+        transcriber = nil
+        isFinishingRecording = false
+        let completions = recordingStopCompletions
+        recordingStopCompletions.removeAll()
+        completions.forEach { $0() }
     }
 
     private func updateLevel(_ newLevel: Float) {
@@ -487,11 +559,10 @@ final class TranscriptionModel: ObservableObject {
         // A denied audio permission delivers pure silence instead of an error.
         let silent = now.timeIntervalSince(lastSoundAt) > 10
         if silent != silentTooLong { silentTooLong = silent }
-        // Every published change redraws the window, transcript included, and levels arrive per audio buffer.
-        // Publish the loudest level at most 20 times a second, which is all the waveform shows.
+        // Only the waveform observes these 20 Hz updates.
         levelPeak = max(levelPeak, newLevel)
         guard now.timeIntervalSince(levelPublishedAt) >= 0.05 else { return }
-        level = levelPeak
+        audioMeter.level = levelPeak
         levelPeak = 0
         levelPublishedAt = now
     }
@@ -508,6 +579,12 @@ final class TranscriptionModel: ObservableObject {
     @discardableResult
     func newTranscript() -> Bool {
         guard isIdle, confirmUnsavedChanges() else { return false }
+        cancelTextOpen()
+        resetTranscript()
+        return true
+    }
+
+    private func resetTranscript() {
         segments = []
         narrationWords = []
         subtitleCues = []
@@ -515,12 +592,12 @@ final class TranscriptionModel: ObservableObject {
         title = ""
         titleChosen = false
         source = .live
+        openedText = nil
         savedURL = nil
         hasUnsavedChanges = false
         lastAutosaveError = nil
         startDate = Date()
         transcriptID = UUID()
-        return true
     }
 
     private func beginTranscript(title: String, source: TranscriptSource) -> Bool {
@@ -560,26 +637,19 @@ final class TranscriptionModel: ObservableObject {
         autosave()
     }
 
-    func timestamp(for segment: TranscriptSegment) -> String {
-        guard source != .live else { return Self.timeFormatter.string(from: startDate.addingTimeInterval(segment.offset)) }
-        let seconds = Int(segment.offset)
-        let (hours, minutes) = (seconds / 3600, seconds / 60 % 60)
-        if case .narration = source {
-            // Subtitles need finer timing: show tenths of a second.
-            let tenths = Int(segment.offset * 10) % 10
-            return hours > 0
-                ? String(format: "%d:%02d:%02d.%d", hours, minutes, seconds % 60, tenths)
-                : String(format: "%02d:%02d.%d", minutes, seconds % 60, tenths)
-        }
-        return hours > 0
-            ? String(format: "%d:%02d:%02d", hours, minutes, seconds % 60)
-            : String(format: "%02d:%02d", minutes, seconds % 60)
+    var transcriptTiming: TranscriptTiming { TranscriptTiming(source: source, startDate: startDate) }
+
+    func timestamp(for segment: TranscriptSegment) -> String { transcriptTiming.timestamp(for: segment) }
+
+    func displayTimestamp(for segment: TranscriptSegment) -> String? {
+        transcriptTiming.displayTimestamp(for: segment)
     }
 
     func transcriptText(includingPartial: Bool = true) -> String {
+        if let openedText { return openedText.text }
         var lines: [String] = []
         switch source {
-        case .live: break
+        case .live, .textFile: break
         case let .file(url), let .narration(url): lines += [title, "Source: \(url.lastPathComponent)", ""]
         case let .youtube(url): lines += [title, "Source: \(url.absoluteString)", ""]
         }
@@ -591,7 +661,7 @@ final class TranscriptionModel: ObservableObject {
     // MARK: - Saving
 
     private func autosave() {
-        guard autosaveEnabled, !segments.isEmpty else { return }
+        guard openedText == nil, autosaveEnabled, !segments.isEmpty else { return }
         do {
             let url = try savedURL ?? uniqueURL(pathExtension: "txt")
             try transcriptText(includingPartial: false).write(to: url, atomically: true, encoding: .utf8)
@@ -646,9 +716,14 @@ final class TranscriptionModel: ObservableObject {
     func save() -> Bool {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = (savedURL?.deletingPathExtension().lastPathComponent ?? Self.fileName(from: title)) + ".txt"
-        panel.directoryURL = savedURL?.deletingLastPathComponent() ?? saveFolder
+        let name = savedURL?.deletingPathExtension().lastPathComponent ?? Self.fileName(from: title)
+        panel.nameFieldStringValue = name + (openedText != nil && savedURL == nil ? " Copy.txt" : ".txt")
+        panel.directoryURL = currentTranscriptURL?.deletingLastPathComponent() ?? saveFolder
         guard panel.runModal() == .OK, let url = panel.url else { return false }
+        if let original = openedTextURL, Self.sameFile(url, original) {
+            errorMessage = "Choose a different name or folder to keep the original transcript intact."
+            return false
+        }
         do {
             try transcriptText(includingPartial: false).write(to: url, atomically: true, encoding: .utf8)
             savedURL = url
@@ -660,9 +735,17 @@ final class TranscriptionModel: ObservableObject {
         }
     }
 
+    func isTranscriptFile(_ url: URL) -> Bool {
+        [savedURL, openedTextURL].compactMap { $0 }.contains { Self.sameFile($0, url) }
+    }
+
+    private static func sameFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        TranscriptFolder.samePath(lhs.resolvingSymlinksInPath(), rhs.resolvingSymlinksInPath())
+    }
+
     func revealInFinder() {
-        if let savedURL {
-            NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+        if let currentTranscriptURL {
+            NSWorkspace.shared.activateFileViewerSelecting([currentTranscriptURL])
         } else {
             try? FileManager.default.createDirectory(at: saveFolder, withIntermediateDirectories: true)
             NSWorkspace.shared.open(saveFolder)
@@ -706,6 +789,13 @@ final class TranscriptionModel: ObservableObject {
         defer { folderVersion += 1 }
         do {
             let destination = try change()
+            if let source, let original = openedTextURL {
+                let moved = TranscriptFolder.relocated(original, from: source, to: destination)
+                if moved != original {
+                    openedText?.url = moved
+                    if savedURL == nil { title = moved.deletingPathExtension().lastPathComponent }
+                }
+            }
             if let source, let saved = savedURL {
                 let renamedOwnFile = TranscriptFolder.samePath(saved, source)
                     && TranscriptFolder.samePath(source.deletingLastPathComponent(), destination.deletingLastPathComponent())
@@ -751,6 +841,73 @@ final class TranscriptionModel: ObservableObject {
     }
 
     // MARK: - Imports
+
+    func chooseTextTranscript() {
+        guard isIdle else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = PlainTextTranscript.supportedTypes
+        panel.directoryURL = currentTranscriptURL?.deletingLastPathComponent() ?? saveFolder
+        panel.message = "Choose an existing plain-text or Markdown transcript."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openTextTranscript(url)
+    }
+
+    /// Schedules a text import. The current transcript stays visible until the new file is ready.
+    @discardableResult
+    func openTextTranscript(_ url: URL, completion: ((Bool) -> Void)? = nil) -> Bool {
+        guard isIdle else { return false }
+        if openingTranscriptURL == url { return true }
+        cancelTextOpen()
+        errorMessage = nil
+        openingTranscriptURL = url
+
+        let read = Task.detached(priority: .userInitiated) {
+            let document = try PlainTextTranscript(url: url)
+            let segments = try document.passages.map {
+                try Task.checkCancellation()
+                return TranscriptSegment(offset: 0, text: $0.text, importedTimestamp: $0.timestamp)
+            }
+            return (document, segments)
+        }
+
+        openTextTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler {
+                await read.result
+            } onCancel: {
+                read.cancel()
+            }
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.openingTranscriptURL = nil
+                    self.openTextTask = nil
+                }
+            }
+            switch result {
+            case let .success((document, segments)):
+                guard self.isIdle, self.confirmUnsavedChanges(), !Task.isCancelled else {
+                    if !Task.isCancelled { completion?(false) }
+                    return
+                }
+                self.resetTranscript()
+                self.openedText = document
+                self.title = url.deletingPathExtension().lastPathComponent
+                self.source = .textFile
+                self.segments = segments
+                completion?(true)
+            case let .failure(error):
+                self.errorMessage = "Couldn't open “\(url.lastPathComponent)”: \(error.localizedDescription)"
+                completion?(false)
+            }
+        }
+        return true
+    }
+
+    private func cancelTextOpen() {
+        openTextTask?.cancel()
+        openTextTask = nil
+        openingTranscriptURL = nil
+    }
 
     func chooseAudioFile() {
         let panel = NSOpenPanel()
@@ -967,7 +1124,7 @@ final class TranscriptionModel: ObservableObject {
 
     /// Called by the window before it closes. Asks first if needed, then closes it itself.
     func windowShouldClose(_ window: NSWindow) -> Bool {
-        guard needsConfirmationBeforeClosing else { return true }
+        guard !defaults.bool(forKey: Self.menuBarPreference), needsConfirmationBeforeClosing else { return true }
         DispatchQueue.main.async { [weak self, weak window] in
             self?.requestClose { approved in
                 guard approved else { return }
@@ -996,6 +1153,11 @@ final class TranscriptionModel: ObservableObject {
                           "Quitting cancels it. The text transcribed so far is kept.",
                           proceed: "Cancel Import and Quit") else { return completion(false) }
             cancelImport()
+        }
+        if isStartingRecording { return completion(false) }
+        if isFinishingRecording {
+            stop { [self] in completion(confirmUnsavedChanges()) }
+            return
         }
         if isRunning {
             guard confirm("Transcription is still running.",

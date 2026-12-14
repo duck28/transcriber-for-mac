@@ -2,34 +2,34 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleName</key>
-	<string>Transcriber</string>
 	<key>CFBundleDisplayName</key>
 	<string>Transcriber</string>
-	<key>CFBundleIdentifier</key>
-	<string>local.transcriber.app</string>
 	<key>CFBundleExecutable</key>
 	<string>Transcriber</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.transcriber.app</string>
+	<key>CFBundleName</key>
+	<string>Transcriber</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.4.1</string>
+	<string>1.4.2</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.4</string>
-	<key>NSPrincipalClass</key>
-	<string>NSApplication</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Transcriber listens to your computer's audio output so it can transcribe it.</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Transcriber listens to the microphone you choose so it can transcribe it.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
 	<string>Transcriber saves transcripts and recordings to Documents › Transcriber.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Transcriber listens to the microphone you choose so it can transcribe it.</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Transcriber converts captured audio to text using on-device speech recognition.</string>
 </dict>

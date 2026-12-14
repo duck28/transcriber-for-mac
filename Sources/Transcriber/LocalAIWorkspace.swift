@@ -45,8 +45,8 @@ final class LocalAIWorkspace: ObservableObject {
 
     func reset() { cancel(); result = ""; sources = []; error = nil; status = "" }
 
-    func generate(mode: String, question: String, language: String, sources snapshot: [AISource],
-                  library: URL? = nil) {
+    func generate(mode: String, question: String, language: String, segments: [TranscriptSegment],
+                  timing: TranscriptTiming, library: URL? = nil) {
         cancel()
         let token = UUID()
         generation = token
@@ -68,9 +68,12 @@ final class LocalAIWorkspace: ObservableObject {
                     }
                     let candidates: [AISource]
                     if let library { candidates = try await LocalAISearch.shared.library(library) }
-                    else { candidates = snapshot }
+                    else {
+                        status = "Preparing transcript…"
+                        candidates = try await Self.prepareSources(segments, timing: timing)
+                    }
                     guard !candidates.isEmpty else { throw LocalAIError.message("There is no transcribed text to search.") }
-                    if library != nil || candidates.map(\.prompt).joined().utf8.count > 12_000 {
+                    if library != nil || Self.needsSearch(candidates) {
                         let revision = try await client.requireLocalModel(config.embeddingModel)
                         evidence = try await LocalAISearch.shared.search(question, in: candidates, client: client,
                                                                         model: config.embeddingModel, revision: revision) { [weak self] text in
@@ -78,9 +81,14 @@ final class LocalAIWorkspace: ObservableObject {
                             self?.status = text
                         }
                     } else { evidence = candidates }
-                } else { evidence = snapshot }
-                guard !evidence.isEmpty else { throw LocalAIError.message("Transcribe or import audio first.") }
-                var chunks = Self.chunks(evidence.map(\.prompt), limit: 6_000)
+                } else {
+                    status = "Preparing transcript…"
+                    evidence = try await Self.prepareSources(segments, timing: timing)
+                }
+                guard !evidence.isEmpty else { throw LocalAIError.message("Open a transcript or transcribe audio first.") }
+                var chunks = try await Self.prepareInBackground {
+                    Self.chunks(evidence.map(\.prompt), limit: 6_000)
+                }
                 guard chunks.count <= 24 else {
                     throw LocalAIError.message("This transcript is too long for one operation. Split the recording into smaller transcripts.")
                 }
@@ -149,6 +157,46 @@ final class LocalAIWorkspace: ObservableObject {
                 }
             }
             if generation == token { isBusy = false; task = nil }
+        }
+    }
+
+    private nonisolated static func prepareSources(_ segments: [TranscriptSegment],
+                                                   timing: TranscriptTiming) async throws -> [AISource] {
+        try await prepareInBackground {
+            try segments.enumerated().flatMap { index, segment in
+                try Task.checkCancellation()
+                let parts = chunks([segment.text], limit: 1800)
+                let label = timing.displayTimestamp(for: segment) ?? "Passage \(index + 1)"
+                return parts.enumerated().map { part, text in
+                    AISource(id: "S\(index + 1)" + (parts.count > 1 ? "P\(part + 1)" : ""),
+                             label: label, text: text, segmentID: segment.id)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func needsSearch(_ sources: [AISource]) -> Bool {
+        var bytes = 0
+        for source in sources {
+            bytes += source.prompt.utf8.count
+            if bytes > 12_000 { return true }
+        }
+        return false
+    }
+
+    private nonisolated static func prepareInBackground<Value: Sendable>(
+        _ work: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try work()
+        }
+        return try await withTaskCancellationHandler {
+            let value = try await task.value
+            try Task.checkCancellation()
+            return value
+        } onCancel: {
+            task.cancel()
         }
     }
 

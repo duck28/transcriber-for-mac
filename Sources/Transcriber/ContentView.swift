@@ -5,7 +5,6 @@ struct ContentView: View {
     @EnvironmentObject private var model: TranscriptionModel
     @State private var isDropTargeted = false
     @State private var renameText = ""
-    @State private var showsLocalAI = false
     @State private var localAIMode = "Notes"
     @State private var revealSegment: UUID?
     // Kept without observing them: their status updates would otherwise redraw the whole transcript.
@@ -49,8 +48,8 @@ struct ContentView: View {
         .sheet(isPresented: $model.showYouTubeImport) {
             YouTubeImportSheet().environmentObject(model)
         }
-        .sheet(isPresented: $showsLocalAI) {
-            LocalAIView(workspace: aiWorkspace, speakers: speakerWorkspace, mode: $localAIMode) { segment in revealSegment = segment; showsLocalAI = false }
+        .sheet(isPresented: $model.showLocalAI) {
+            LocalAIView(workspace: aiWorkspace, speakers: speakerWorkspace, mode: $localAIMode) { segment in revealSegment = segment; model.showLocalAI = false }
                 .environmentObject(model)
         }
         .alert("Rename Transcript", isPresented: $model.showRenameTranscript) {
@@ -58,7 +57,9 @@ struct ContentView: View {
             Button("Rename") { model.renameTranscript(renameText) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(model.segments.isEmpty ? "The next transcript gets this name." : "Its saved file is renamed too.")
+            Text(model.segments.isEmpty ? "The next transcript gets this name."
+                 : model.openedTextURL != nil && model.savedURL == nil ? "This names the transcript in Transcriber."
+                 : "Its saved file is renamed too.")
         }
         .onChange(of: model.showRenameTranscript) { _, isShown in
             if isShown { renameText = model.title }
@@ -82,17 +83,18 @@ struct ContentView: View {
     private var main: some View {
         ScrollViewReader { proxy in
             transcript
+                .id(model.transcriptID)
                 .safeAreaInset(edge: .top, spacing: 0) { notices }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 0) {
-                        if !followsNewText {
+                        if !followsNewText && model.source != .textFile {
                             latestButton(proxy)
                         }
                         controlBar
                     }
                 }
                 .onChange(of: model.segments.count) {
-                    if followsNewText { proxy.scrollTo("bottom", anchor: .bottom) }
+                    if followsNewText && model.source != .textFile { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onChange(of: model.partialText) {
                     if followsNewText { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -101,7 +103,6 @@ struct ContentView: View {
                     aiWorkspace.reset(); speakerWorkspace.reset()
                     localAIMode = "Notes"
                     followsNewText = true
-                    proxy.scrollTo("bottom", anchor: .bottom)
                 }
                 .onChange(of: revealSegment) {
                     if let revealSegment {
@@ -122,16 +123,20 @@ struct ContentView: View {
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first, model.isIdle else { return false }
+            if PlainTextTranscript.supports(url) { return model.openTextTranscript(url) }
+            guard model.isSelectedLocaleInstalled else { return false }
             model.transcribeFile(url)
             return true
         } isTargeted: { isDropTargeted = $0 && model.isIdle }
     }
 
     private var statusText: String {
+        if let url = model.openingTranscriptURL { return "Opening \(url.lastPathComponent)…" }
         let count = model.segments.count == 1 ? "1 segment" : "\(model.segments.count) segments"
         if model.segments.isEmpty { return "Transcribed on this Mac" }
         if model.hasUnsavedChanges { return "\(count) · Not saved" }
         if let url = model.savedURL { return "\(count) · Saved to \(url.lastPathComponent)" }
+        if let url = model.openedTextURL { return "\(count) · Opened from \(url.lastPathComponent)" }
         return count
     }
 
@@ -182,7 +187,7 @@ struct ContentView: View {
             .help(model.showsSidebar ? "Hide the transcript folder (⌃⌘S)" : "Show the transcript folder (⌃⌘S)")
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Button("Local AI", systemImage: "sparkles") { showsLocalAI = true }
+            Button("Local AI", systemImage: "sparkles") { model.showLocalAI = true }
                 .help("Generate notes, ask your transcripts, refine text, or label speakers locally")
             Toggle(isOn: $model.narratorMode) {
                 Label("Narrator Mode", systemImage: "captions.bubble")
@@ -208,13 +213,17 @@ struct ContentView: View {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
+                Button("Open Transcript…", systemImage: "doc.text", action: model.chooseTextTranscript)
+                Divider()
                 Button(model.narratorMode ? "Voiceover…" : "Audio File…", systemImage: "waveform", action: model.chooseAudioFile)
+                    .disabled(!model.isSelectedLocaleInstalled)
                 Button("YouTube Video…", systemImage: "play.rectangle") { model.showYouTubeImport = true }
+                    .disabled(!model.isSelectedLocaleInstalled)
             } label: {
                 Label("Import", systemImage: "plus")
             }
-            .disabled(!model.isIdle || !model.isSelectedLocaleInstalled)
-            .help("Transcribe a recording, such as a voice memo, or a YouTube video")
+            .disabled(!model.isIdle)
+            .help("Open a transcript or transcribe audio or video")
 
             Button("New Transcript", systemImage: "square.and.pencil") { model.newTranscript() }
                 .disabled(!model.canStartNewTranscript)
@@ -238,7 +247,7 @@ struct ContentView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(model.segments) { segment in
-                    SegmentRow(timestamp: model.timestamp(for: segment), text: segment.text)
+                    SegmentRow(timestamp: model.displayTimestamp(for: segment), text: segment.text)
                 }
                 if !model.partialText.isEmpty {
                     SegmentRow(timestamp: nil, text: model.partialText)
@@ -297,6 +306,9 @@ struct ContentView: View {
             } description: {
                 Text("Drop a voiceover here to turn it into subtitles timed to every word. Export them as SRT for DaVinci Resolve and Premiere Pro, or as a Final Cut Pro project with the voiceover and captions already in sync.")
             } actions: {
+                Button("Open Transcript…", systemImage: "doc.text", action: model.chooseTextTranscript)
+                    .glassButtonStyle()
+                    .disabled(!model.isIdle)
                 Button("Choose Voiceover…", systemImage: "waveform", action: model.chooseAudioFile)
                     .glassButtonStyle(prominent: true)
                     .disabled(!model.isSelectedLocaleInstalled)
@@ -308,6 +320,9 @@ struct ContentView: View {
                 Text(model.usesMicrophone ? "Press the record button to transcribe what your microphone hears, or transcribe a recording or a YouTube video. You can also drop an audio file here."
                                           : "Press the record button to transcribe whatever your Mac is playing, or transcribe a recording or a YouTube video. You can also drop an audio file here.")
             } actions: {
+                Button("Open Transcript…", systemImage: "doc.text", action: model.chooseTextTranscript)
+                    .glassButtonStyle()
+                    .disabled(!model.isIdle)
                 Button("Transcribe a File…", systemImage: "waveform", action: model.chooseAudioFile)
                     .glassButtonStyle()
                     .disabled(!model.isSelectedLocaleInstalled)
@@ -323,7 +338,7 @@ struct ContentView: View {
             .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
             .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay {
-                Label("Drop to Transcribe", systemImage: "arrow.down.doc")
+                Label("Drop Audio or a Transcript", systemImage: "arrow.down.doc")
                     .font(.title3.weight(.medium))
                     .padding(.horizontal, 20)
                     .padding(.vertical, 12)
@@ -399,7 +414,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 RecordButton(isRunning: model.isRunning, action: model.toggle)
                     .keyboardShortcut("r", modifiers: .command)
-                    .disabled(!model.isRunning && (!model.isIdle || !model.isSelectedLocaleInstalled))
+                    .disabled(!model.canToggleTranscription)
                     .help(model.isRunning ? "Stop transcribing (⌘R)" : "Start transcribing (⌘R)")
                 meterControls
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -449,7 +464,7 @@ struct ContentView: View {
 
     private var meterControls: some View {
         HStack(spacing: 12) {
-            Waveform(level: model.level, isActive: model.isRunning)
+            MeterWaveform(meter: model.audioMeter, isActive: model.isRunning)
             Group {
                 if let start = model.runStartedAt {
                     Text(start, style: .timer)
@@ -603,6 +618,15 @@ private struct RecordButton: View {
         }
         .animation(.spring(duration: 0.35, bounce: 0.3), value: isRunning)
         .accessibilityLabel(isRunning ? "Stop" : "Start")
+    }
+}
+
+private struct MeterWaveform: View {
+    @ObservedObject var meter: AudioMeter
+    let isActive: Bool
+
+    var body: some View {
+        Waveform(level: meter.level, isActive: isActive)
     }
 }
 

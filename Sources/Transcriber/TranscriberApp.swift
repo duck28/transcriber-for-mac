@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct TranscriberApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @AppStorage(TranscriptionModel.menuBarPreference) private var showsMenuBarItem = false
 
     var body: some Scene {
         Window("Transcriber", id: "main") {
@@ -17,6 +18,77 @@ struct TranscriberApp: App {
             SettingsView()
                 .environmentObject(appDelegate.model)
         }
+
+        MenuBarExtra(isInserted: $showsMenuBarItem) {
+            TranscriberMenuBar(model: appDelegate.model)
+        } label: {
+            MenuBarIcon(model: appDelegate.model)
+        }
+        .menuBarExtraStyle(.menu)
+    }
+}
+
+private struct MenuBarIcon: View {
+    @ObservedObject var model: TranscriptionModel
+
+    var body: some View {
+        Image(systemName: model.isRunning ? "record.circle.fill" : "waveform")
+            .accessibilityLabel(model.isRunning ? "Transcriber is recording" : "Transcriber")
+    }
+}
+
+@MainActor
+private struct TranscriberMenuBar: View {
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var model: TranscriptionModel
+
+    var body: some View {
+        if model.isRunning {
+            Text("Transcribing")
+        } else if model.isStartingRecording {
+            Text("Preparing transcription…")
+        } else if model.isFinishingRecording {
+            Text("Finishing transcription…")
+        } else if let activity = model.activity {
+            Text(activity.title)
+        }
+        if !model.isRunning, let error = model.errorMessage {
+            Text(error)
+        }
+        Button(model.isRunning ? "Stop Transcribing" : "Start Transcribing") {
+            if !model.isRunning && model.hasUnsavedChanges { showWindow() }
+            model.toggle()
+        }
+        .disabled(!model.canToggleTranscription)
+        Button("Show Transcriber", action: showWindow)
+
+        Divider()
+
+        Button("Open Transcript…") {
+            showWindow()
+            model.chooseTextTranscript()
+        }
+        .disabled(!model.isIdle)
+        Button("Copy Transcript", action: model.copyToClipboard)
+            .disabled(model.segments.isEmpty)
+        Button("Local AI…") {
+            showWindow()
+            model.showLocalAI = true
+        }
+        .disabled(!model.isIdle || model.segments.isEmpty)
+
+        Divider()
+
+        SettingsLink { Text("Settings…") }
+        Button("Quit Transcriber") {
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func showWindow() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
     }
 }
 
@@ -29,7 +101,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UpdateChecker.shared.checkOnLaunch()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !UserDefaults.standard.bool(forKey: TranscriptionModel.menuBarPreference)
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model.applicationShouldTerminate()
@@ -48,8 +122,11 @@ private struct TranscriberCommands: Commands {
                 .keyboardShortcut("n")
                 .disabled(!model.canStartNewTranscript)
             Divider()
-            Button("Transcribe Audio File…", action: model.chooseAudioFile)
+            Button("Open Transcript…", action: model.chooseTextTranscript)
                 .keyboardShortcut("o")
+                .disabled(!model.isIdle)
+            Button("Transcribe Audio File…", action: model.chooseAudioFile)
+                .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(!model.isIdle || !model.isSelectedLocaleInstalled)
             Button("Import from YouTube…") { model.showYouTubeImport = true }
                 .keyboardShortcut("y", modifiers: [.command, .shift])

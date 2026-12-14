@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct SettingsView: View {
     @EnvironmentObject private var model: TranscriptionModel
+    @AppStorage(TranscriptionModel.menuBarPreference) private var showsMenuBarItem = false
 
     var body: some View {
         Form {
@@ -10,6 +11,13 @@ struct SettingsView: View {
                 ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
+
+            Section("Menu Bar") {
+                Toggle("Show Transcriber in the menu bar", isOn: $showsMenuBarItem)
+                Text("Access recording controls even when the main window is closed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             Section("Speech Recognition") {
                 Picker("Engine", selection: $model.speechEngine) {
