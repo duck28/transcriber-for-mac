@@ -140,10 +140,19 @@ final class SystemAudioCapture: AudioCapture {
 
     private static func defaultOutputDeviceUID() throws -> String {
         let deviceID = try readProperty(AudioObjectID(kAudioObjectSystemObject),
-                                        kAudioHardwarePropertyDefaultSystemOutputDevice,
+                                        kAudioHardwarePropertyDefaultOutputDevice,
                                         as: AudioObjectID(kAudioObjectUnknown))
-        let uid = try readProperty(deviceID, kAudioDevicePropertyDeviceUID, as: "" as CFString)
-        return uid as String
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value)
+        guard status == noErr, let value else {
+            throw CaptureError.coreAudio("Reading audio property \(kAudioDevicePropertyDeviceUID)", status)
+        }
+        return value.takeRetainedValue() as String
     }
 
     private static func readProperty<T>(_ objectID: AudioObjectID, _ selector: AudioObjectPropertySelector,

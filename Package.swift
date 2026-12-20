@@ -13,6 +13,11 @@ let package = Package(
             name: "Transcriber",
             dependencies: [.product(name: "WhisperKit", package: "WhisperKit")],
             path: "Sources/Transcriber"
-        )
+        ),
+        .testTarget(
+            name: "TranscriberTests",
+            dependencies: ["Transcriber"],
+            path: "Tests/TranscriberTests"
+        ),
     ]
 )

@@ -59,6 +59,14 @@ final class LocalSpeakerProcess: @unchecked Sendable {
         if executable.hasPrefix("/") { worker.executableURL = URL(fileURLWithPath: executable) }
         else { worker.executableURL = URL(fileURLWithPath: "/usr/bin/env"); arguments.insert(executable, at: 0) }
         worker.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "\(home)/.local/bin"]
+        if executable.hasPrefix("/") {
+            extraPaths.insert(URL(fileURLWithPath: executable).deletingLastPathComponent().path, at: 0)
+        }
+        environment["PATH"] = (extraPaths + [environment["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
+        worker.environment = environment
         worker.standardOutput = logHandle
         worker.standardError = logHandle
         try await withTaskCancellationHandler {
@@ -135,8 +143,10 @@ final class LocalSpeakers: ObservableObject {
                 let finalTime = analysis.segments.map(\.end).max() ?? 0
                 lines = segments.enumerated().map { index, segment in
                     // Live timestamps mark phrase completion; imported timestamps mark phrase start.
-                    let start = live ? (index > 0 ? segments[index - 1].offset : 0) : segment.offset
-                    let end = live ? max(start + 0.01, segment.offset)
+                    let liveOffset = segment.audioOffset ?? segment.offset
+                    let previousLiveOffset = index > 0 ? (segments[index - 1].audioOffset ?? segments[index - 1].offset) : 0
+                    let start = live ? (previousLiveOffset <= liveOffset ? previousLiveOffset : 0) : segment.offset
+                    let end = live ? max(start + 0.01, liveOffset)
                         : (segment.end ?? (index + 1 < segments.count ? segments[index + 1].offset : max(finalTime, start + 1)))
                     var overlap: [String: Double] = [:]
                     for turn in analysis.segments {

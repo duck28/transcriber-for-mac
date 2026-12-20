@@ -22,7 +22,7 @@ enum TranscriptFolder {
         var errorDescription: String? {
             switch self {
             case .invalidName: return "Enter a name that doesn't start with a period and doesn't contain “/” or “:”."
-            case let .exists(name): return "There's already an item named “(name)” there."
+            case let .exists(name): return "There's already an item named “\(name)” there."
             case .intoItself: return "A folder can't be moved into itself."
             }
         }

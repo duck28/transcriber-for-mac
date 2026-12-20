@@ -10,6 +10,8 @@ struct TranscriptSegment: Identifiable, Sendable {
     let text: String
     /// When the segment ends; only known for subtitle cues.
     var end: TimeInterval? = nil
+    /// Seconds since the current live recording run started (for aligning with the saved audio file).
+    var audioOffset: TimeInterval? = nil
     /// The literal timestamp from a text file, when the file supplies one.
     var importedTimestamp: String? = nil
 }
@@ -50,6 +52,7 @@ struct TranscriptTiming: Sendable {
     let source: TranscriptSource
     let startDate: Date
 
+    private static let timeFormatterLock = NSLock()
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
@@ -58,7 +61,9 @@ struct TranscriptTiming: Sendable {
 
     func timestamp(for segment: TranscriptSegment) -> String {
         guard source != .live else {
-            return Self.timeFormatter.string(from: startDate.addingTimeInterval(segment.offset))
+            return Self.timeFormatterLock.withLock {
+                Self.timeFormatter.string(from: startDate.addingTimeInterval(segment.offset))
+            }
         }
         let seconds = Int(segment.offset)
         let (hours, minutes) = (seconds / 3600, seconds / 60 % 60)
@@ -106,8 +111,10 @@ final class TranscriptionModel: ObservableObject {
     @Published private(set) var source: TranscriptSource = .live
     /// Where the transcript is saved; auto-save keeps writing to this file.
     @Published private(set) var savedURL: URL?
+    @Published private(set) var lastRecordedAudioURL: URL?
     @Published private(set) var hasUnsavedChanges = false
     private var startDate = Date()
+    private var startTask: Task<Void, Never>?
     private var openedText: PlainTextTranscript?
     private var openTextTask: Task<Void, Never>?
     @Published private(set) var openingTranscriptURL: URL?
@@ -443,8 +450,11 @@ final class TranscriptionModel: ObservableObject {
     func toggle() {
         if isRunning {
             stop()
-        } else {
-            Task { await start() }
+        } else if !isStartingRecording {
+            startTask = Task {
+                defer { self.startTask = nil }
+                await start()
+            }
         }
     }
 
@@ -454,8 +464,10 @@ final class TranscriptionModel: ObservableObject {
         if usesWhisper {
             do {
                 try await prepareWhisper()
+            } catch is CancellationError {
+                return false
             } catch {
-                errorMessage = error.localizedDescription
+                if !Task.isCancelled { errorMessage = error.localizedDescription }
                 return false
             }
         } else {
@@ -464,11 +476,12 @@ final class TranscriptionModel: ObservableObject {
                 return false
             }
         }
+        guard !Task.isCancelled else { return false }
         if usesMicrophone, !(await MicrophoneCapture.requestAuthorization()) {
             errorMessage = MicrophoneCapture.CaptureError.notAuthorized.errorDescription
             return false
         }
-        return true
+        return !Task.isCancelled
     }
 
     func start() async {
@@ -491,14 +504,22 @@ final class TranscriptionModel: ObservableObject {
             live.onPartial = { [weak self] text in self?.partialText = text }
             live.onFinal = { [weak self] text in
                 guard let self else { return }
-                self.append([TranscriptSegment(offset: Date().timeIntervalSince(self.startDate), text: text)])
+                let now = Date()
+                self.append([TranscriptSegment(offset: now.timeIntervalSince(self.startDate),
+                                               text: text,
+                                               audioOffset: self.runStartedAt.map { now.timeIntervalSince($0) })])
             }
             live.onLevel = { [weak self] level in
                 DispatchQueue.main.async { self?.updateLevel(level) }
             }
+            live.onError = { [weak self] message in
+                self?.errorMessage = "Live transcription error: \(message)"
+            }
             live.start()
 
-            let recorder = recordAudio ? AudioRecorder(url: try uniqueURL(pathExtension: "m4a")) : nil
+            let audioFolder = savedURL?.deletingLastPathComponent() ?? saveFolder
+            let audioURL = recordAudio ? try uniqueURL(in: audioFolder, pathExtension: "m4a") : nil
+            let recorder = audioURL.map { AudioRecorder(url: $0) }
             recorder?.onError = { [weak self] error in
                 self?.errorMessage = "Couldn't save the audio: \(error.localizedDescription)"
             }
@@ -511,6 +532,7 @@ final class TranscriptionModel: ObservableObject {
             self.transcriber = live
             self.capture = capture
             self.recorder = recorder
+            if let audioURL { self.lastRecordedAudioURL = audioURL }
             lastSoundAt = Date()
             silentTooLong = false
             isRunning = true
@@ -594,6 +616,7 @@ final class TranscriptionModel: ObservableObject {
         source = .live
         openedText = nil
         savedURL = nil
+        lastRecordedAudioURL = nil
         hasUnsavedChanges = false
         lastAutosaveError = nil
         startDate = Date()
@@ -684,15 +707,16 @@ final class TranscriptionModel: ObservableObject {
         }
     }
 
-    /// A file in the save folder named after the transcript that doesn't exist yet.
-    private func uniqueURL(pathExtension: String) throws -> URL {
+    /// A file in `folder` (defaulting to the save folder) named after the transcript that doesn't exist yet.
+    private func uniqueURL(in folder: URL? = nil, pathExtension: String) throws -> URL {
+        let targetFolder = folder ?? saveFolder
         let fileManager = FileManager.default
-        try fileManager.createDirectory(at: saveFolder, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: targetFolder, withIntermediateDirectories: true)
         let base = Self.fileName(from: title)
-        var url = saveFolder.appendingPathComponent(base).appendingPathExtension(pathExtension)
+        var url = targetFolder.appendingPathComponent(base).appendingPathExtension(pathExtension)
         var number = 2
         while fileManager.fileExists(atPath: url.path) {
-            url = saveFolder.appendingPathComponent("\(base) \(number)").appendingPathExtension(pathExtension)
+            url = targetFolder.appendingPathComponent("\(base) \(number)").appendingPathExtension(pathExtension)
             number += 1
         }
         return url
@@ -1004,6 +1028,7 @@ final class TranscriptionModel: ObservableObject {
 
     func cancelImport() {
         importTask?.cancel()
+        startTask?.cancel()
     }
 
     private func recognize(_ url: URL) async throws {
@@ -1154,7 +1179,12 @@ final class TranscriptionModel: ObservableObject {
                           proceed: "Cancel Import and Quit") else { return completion(false) }
             cancelImport()
         }
-        if isStartingRecording { return completion(false) }
+        if isStartingRecording {
+            guard confirm("Whisper is still preparing.",
+                          "Quitting cancels preparing the speech model.",
+                          proceed: "Cancel and Quit") else { return completion(false) }
+            startTask?.cancel()
+        }
         if isFinishingRecording {
             stop { [self] in completion(confirmUnsavedChanges()) }
             return

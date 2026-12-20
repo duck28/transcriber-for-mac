@@ -17,6 +17,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Run Swift unit tests
+        run: swift test
+
+      - name: Run speaker diarization worker tests
+        run: |
+          python3 -m venv /tmp/diarize-test-venv
+          /tmp/diarize-test-venv/bin/pip install numpy soundfile
+          /tmp/diarize-test-venv/bin/python -m unittest discover -s scripts -p 'test_*.py'
+
       - name: Build Transcriber.app and Transcriber.dmg
         run: ./build.sh
 

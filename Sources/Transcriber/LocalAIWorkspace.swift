@@ -87,7 +87,7 @@ final class LocalAIWorkspace: ObservableObject {
                 }
                 guard !evidence.isEmpty else { throw LocalAIError.message("Open a transcript or transcribe audio first.") }
                 var chunks = try await Self.prepareInBackground {
-                    Self.chunks(evidence.map(\.prompt), limit: 6_000)
+                    Self.chunkSources(evidence, limit: 6_000)
                 }
                 guard chunks.count <= 24 else {
                     throw LocalAIError.message("This transcript is too long for one operation. Split the recording into smaller transcripts.")
@@ -111,16 +111,16 @@ final class LocalAIWorkspace: ObservableObject {
                     instruction = "Translate the transcript into \(language). Preserve meaning, uncertainty and all source IDs. Do not summarize."
                 default:
                     instruction = "Return JSON matching the supplied schema. Answer using only the evidence, with exact source IDs without brackets in sources. If evidence is insufficient, say so and set insufficient_evidence=true. Question: \(question)"
-                    chunks = [chunks.joined(separator: "\n\n")]
+                    chunks = [(prompt: chunks.map(\.prompt).joined(separator: "\n\n"), sources: evidence)]
                 }
                 var outputs: [String] = []
                 for (index, chunk) in chunks.enumerated() {
                     try Task.checkCancellation()
                     status = "\(mode): part \(index + 1) of \(chunks.count)…"
                     let raw = try await client.chat(model: config.model, instruction: guardrails + "\n" + instruction,
-                                                    content: "TRANSCRIPT EVIDENCE\n" + chunk,
+                                                    content: "TRANSCRIPT EVIDENCE\n" + chunk.prompt,
                                                     format: mode == "Notes" ? LocalAIStructured.notesSchema : (mode == "Ask" ? LocalAIStructured.answerSchema : nil))
-                    let supplied = evidence.filter { chunk.contains("[\($0.id)]") }
+                    let supplied = chunk.sources
                     if mode == "Notes" { outputs.append(try LocalAIStructured.renderNotes(raw, evidence: supplied)) }
                     else if mode == "Ask" { outputs.append(try LocalAIStructured.renderAnswer(raw, evidence: supplied)) }
                     else {
@@ -200,6 +200,28 @@ final class LocalAIWorkspace: ObservableObject {
         }
     }
 
+    nonisolated static func chunkSources(_ sources: [AISource], limit: Int) -> [(prompt: String, sources: [AISource])] {
+        var result: [(prompt: String, sources: [AISource])] = []
+        var currentPrompt = ""
+        var currentSources: [AISource] = []
+        for source in sources {
+            let pieces = chunks([source.prompt], limit: limit)
+            for piece in pieces {
+                if !currentPrompt.isEmpty, currentPrompt.utf8.count + piece.utf8.count + 2 > limit {
+                    result.append((currentPrompt, currentSources))
+                    currentPrompt = ""
+                    currentSources = []
+                }
+                currentPrompt += (currentPrompt.isEmpty ? "" : "\n\n") + piece
+                if currentSources.last?.id != source.id {
+                    currentSources.append(source)
+                }
+            }
+        }
+        if !currentPrompt.isEmpty { result.append((currentPrompt, currentSources)) }
+        return result
+    }
+
     nonisolated static func chunks(_ strings: [String], limit: Int) -> [String] {
         var chunks: [String] = []
         var current = ""
@@ -245,17 +267,27 @@ actor LocalAISearch {
         }
         var passages: [AISource] = []
         var count = 0
+        let supportedExtensions: Set<String> = ["txt", "text", "md", "markdown"]
         for case let file as URL in files {
             try Task.checkCancellation()
             let info = try file.resourceValues(forKeys: Set(keys))
             if info.isSymbolicLink == true { files.skipDescendants(); continue }
-            guard info.isRegularFile == true, file.pathExtension.lowercased() == "txt" else { continue }
+            guard info.isRegularFile == true, supportedExtensions.contains(file.pathExtension.lowercased()) else { continue }
+            // Skip oversized or non-text files instead of failing the entire library search.
+            guard (info.fileSize ?? 0) <= 2_000_000 else { continue }
+            let text: String
+            if let utf8 = try? String(contentsOf: file, encoding: .utf8) {
+                text = utf8
+            } else if let utf16 = try? String(contentsOf: file, encoding: .utf16) {
+                text = utf16
+            } else {
+                continue
+            }
+            guard text.range(of: #"(?m)^\[\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\]\s+"#, options: .regularExpression) != nil else { continue }
             count += 1
-            guard count <= 300, (info.fileSize ?? 0) <= 2_000_000 else {
+            guard count <= 300 else {
                 throw LocalAIError.message("Library search supports up to 300 transcripts, each under 2 MB. Choose a smaller transcript folder in Settings.")
             }
-            let text = try String(contentsOf: file, encoding: .utf8)
-            guard text.range(of: #"(?m)^\[\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\]\s+"#, options: .regularExpression) != nil else { continue }
             let lines = text.components(separatedBy: .newlines)
             var chunk = ""
             var firstLine = 1

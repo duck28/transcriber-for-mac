@@ -109,10 +109,10 @@ struct LocalAIView: View {
         .onAppear {
             switch model.source {
             case let .file(url), let .narration(url): audio = url
+            case .live: if audio == nil { audio = model.lastRecordedAudioURL }
             default: break
             }
         }
-        .onDisappear { workspace.cancel(); speakers.cancel() }
         .onChange(of: model.transcriptID) {
             workspace.cancel(); speakers.cancel(); dismiss()
         }
@@ -167,7 +167,10 @@ struct LocalAIView: View {
                     ForEach(workspace.sources) { source in
                         Button {
                             if let segment = source.segmentID { onRevealSegment(segment) }
-                            else if let file = source.file { NSWorkspace.shared.open(file) }
+                            else if let file = source.file {
+                                model.openTextTranscript(file)
+                                dismiss()
+                            }
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("[\(source.id)] \(source.label)").font(.callout.weight(.semibold))
@@ -201,7 +204,9 @@ struct LocalAIView: View {
     }
 
     private func saveDraft() {
-        let panel = NSSavePanel(); panel.allowedContentTypes = [.plainText]
+        let panel = NSSavePanel()
+        let markdownType = UTType(filenameExtension: "md") ?? .plainText
+        panel.allowedContentTypes = [markdownType, .plainText]
         panel.nameFieldStringValue = (model.title.isEmpty ? "Transcript" : model.title) + "." + mode.lowercased().replacingOccurrences(of: " ", with: "-") + ".md"
         panel.directoryURL = model.currentTranscriptURL?.deletingLastPathComponent() ?? model.saveFolder
         guard panel.runModal() == .OK, let url = panel.url else { return }

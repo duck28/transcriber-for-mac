@@ -5,12 +5,20 @@ protocol SpeechTranscribing: AnyObject {
     var onPartial: ((String) -> Void)? { get set }
     var onFinal: ((String) -> Void)? { get set }
     var onLevel: ((Float) -> Void)? { get set }
+    var onError: ((String) -> Void)? { get set }
     /// Call on the main thread.
     func start()
     /// Call on the main thread. The last segment is flushed through `onFinal`, then `completion` runs.
     func stop(completion: (() -> Void)?)
     /// Safe to call from the audio thread.
     func append(_ buffer: AVAudioPCMBuffer)
+}
+
+extension SpeechTranscribing {
+    var onError: ((String) -> Void)? {
+        get { nil }
+        set {}
+    }
 }
 
 extension LiveTranscriber: SpeechTranscribing {}
@@ -25,6 +33,7 @@ final class WhisperLiveTranscriber: SpeechTranscribing {
     var onPartial: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onLevel: ((Float) -> Void)?
+    var onError: ((String) -> Void)?
 
     private let engine: WhisperEngine
     private let language: String?
@@ -198,13 +207,20 @@ final class WhisperLiveTranscriber: SpeechTranscribing {
     }
 
     private func run(_ audio: [Float], stoppable: Bool, then handle: @escaping (String?) -> Void) {
-        let (engine, language, swissSpelling, parameters, flag) = (engine, language, swissSpelling, parameters, cancelPreview)
+        let (engine, language, swissSpelling, parameters, glossary, flag) = (engine, language, swissSpelling, parameters, glossary, cancelPreview)
         var shouldStop: (@Sendable () -> Bool)?
         if stoppable { shouldStop = { flag.isSet } }
         worker = Task { @MainActor [weak self] in
-            let text = try? await engine.transcribe(audio, language: language, swissSpelling: swissSpelling,
-                                                    wordTimestamps: false, parameters: parameters, glossary: glossary,
-                                                    shouldStop: shouldStop)?.text
+            var text: String?
+            do {
+                text = try await engine.transcribe(audio, language: language, swissSpelling: swissSpelling,
+                                                   wordTimestamps: false, parameters: parameters, glossary: glossary,
+                                                   shouldStop: shouldStop)?.text
+            } catch {
+                if !(error is CancellationError), !stoppable {
+                    self?.onError?(error.localizedDescription)
+                }
+            }
             guard let self else { return }
             self.worker = nil
             handle(text)

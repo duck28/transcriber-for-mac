@@ -250,7 +250,7 @@ struct ContentView: View {
                     SegmentRow(timestamp: model.displayTimestamp(for: segment), text: segment.text)
                 }
                 if !model.partialText.isEmpty {
-                    SegmentRow(timestamp: nil, text: model.partialText)
+                    SegmentRow(timestamp: nil, text: model.partialText, isPartial: true)
                 }
                 Color.clear.frame(height: 1).id("bottom")
             }
@@ -557,9 +557,10 @@ private struct UpdateNotice: View {
 }
 
 private struct SegmentRow: View {
-    /// nil for the text that is still being recognized.
+    /// nil when the segment has no timestamp (e.g. untimestamped opened text or live preview).
     let timestamp: String?
     let text: String
+    var isPartial: Bool = false
     @State private var isHovered = false
 
     var body: some View {
@@ -571,7 +572,7 @@ private struct SegmentRow: View {
             Text(text)
                 .font(.body)
                 .lineSpacing(3)
-                .foregroundStyle(timestamp == nil ? .secondary : .primary)
+                .foregroundStyle(isPartial ? .secondary : .primary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
